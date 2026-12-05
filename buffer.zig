@@ -21,6 +21,8 @@ const EditOp = struct {
     text: []u8,
     cursor_before: usize,
     cursor_after: usize,
+    group_id: u32,
+    mergeable: bool = false,
 
     fn deinit(self: *EditOp, allocator: std.mem.Allocator) void {
         allocator.free(self.text);
@@ -38,6 +40,9 @@ pub const Buffer = struct {
     redo_stack: std.ArrayList(EditOp) = .empty,
     saved_undo_depth: ?usize = 0,
     is_dir: bool = false,
+    next_group_id: u32 = 1,
+    active_group_id: ?u32 = null,
+    undo_break: bool = true,
 
     pub fn init(allocator: std.mem.Allocator) !Buffer {
         var b = Buffer{ .allocator = allocator };
@@ -65,6 +70,32 @@ pub const Buffer = struct {
         self.redo_stack.clearRetainingCapacity();
     }
 
+    pub fn breakUndoGroup(self: *Buffer) void {
+        self.undo_break = true;
+    }
+
+    pub fn beginGroup(self: *Buffer) void {
+        self.undo_break = true;
+        if (self.active_group_id == null) {
+            self.active_group_id = self.next_group_id;
+            self.next_group_id +%= 1;
+            if (self.next_group_id == 0) self.next_group_id = 1;
+        }
+    }
+
+    pub fn endGroup(self: *Buffer) void {
+        self.active_group_id = null;
+        self.undo_break = true;
+    }
+
+    fn allocGroupId(self: *Buffer) u32 {
+        if (self.active_group_id) |gid| return gid;
+        const gid = self.next_group_id;
+        self.next_group_id +%= 1;
+        if (self.next_group_id == 0) self.next_group_id = 1;
+        return gid;
+    }
+
     pub fn isDirty(self: *const Buffer) bool {
         if (self.is_dir) return false;
         return if (self.saved_undo_depth) |d| d != self.undo_stack.items.len else true;
@@ -72,6 +103,7 @@ pub const Buffer = struct {
 
     pub fn markSaved(self: *Buffer) void {
         self.saved_undo_depth = self.undo_stack.items.len;
+        self.undo_break = true;
     }
 
     pub fn setTextRaw(self: *Buffer, text: []const u8) !void {
@@ -82,6 +114,7 @@ pub const Buffer = struct {
         self.cursor = 0;
         self.anchor = null;
         self.desired_col = null;
+        self.undo_break = true;
         try self.rebuildLineIndex();
     }
 
@@ -118,7 +151,6 @@ pub const Buffer = struct {
     pub fn offsetToPos(self: *const Buffer, offset: usize) Pos {
         const clamped = @min(offset, self.data.items.len);
         const starts = self.line_starts.items;
-        // Binary search for greatest start <= clamped
         var lo: usize = 0;
         var hi: usize = starts.len;
         while (lo + 1 < hi) {
@@ -175,13 +207,64 @@ pub const Buffer = struct {
         try self.rebuildLineIndex();
     }
 
-    fn recordOp(self: *Buffer, kind: EditKind, pos: usize, text: []const u8, cursor_before: usize, cursor_after: usize) !void {
+    fn recordOp(
+        self: *Buffer,
+        kind: EditKind,
+        pos: usize,
+        text: []const u8,
+        cursor_before: usize,
+        cursor_after: usize,
+        mergeable: bool,
+    ) !void {
         if (self.saved_undo_depth) |d| {
             if (d > self.undo_stack.items.len) {
                 self.saved_undo_depth = null;
             }
         }
         self.clearRedo();
+
+        // Coalesce contiguous single-character typing / backspacing into word-like undo chunks
+        if (mergeable and !self.undo_break and self.active_group_id == null and self.undo_stack.items.len > 0) {
+            const top = &self.undo_stack.items[self.undo_stack.items.len - 1];
+            const at_saved_boundary = if (self.saved_undo_depth) |d| d == self.undo_stack.items.len else false;
+            if (!at_saved_boundary and top.mergeable and top.kind == kind) {
+                if (kind == .insert and top.pos + top.text.len == pos and text.len > 0 and text[0] != '\n') {
+                    const prev_is_space = top.text.len > 0 and std.ascii.isWhitespace(top.text[top.text.len - 1]);
+                    const cur_is_space = std.ascii.isWhitespace(text[0]);
+                    // Break group when transitioning from whitespace to a new word
+                    if (!(prev_is_space and !cur_is_space)) {
+                        const merged = try self.allocator.alloc(u8, top.text.len + text.len);
+                        @memcpy(merged[0..top.text.len], top.text);
+                        @memcpy(merged[top.text.len..], text);
+                        self.allocator.free(top.text);
+                        top.text = merged;
+                        top.cursor_after = cursor_after;
+                        return;
+                    }
+                } else if (kind == .delete and text.len > 0 and text[0] != '\n') {
+                    // Backspace merges leftward; Delete merges rightward
+                    if (pos + text.len == top.pos) {
+                        const merged = try self.allocator.alloc(u8, text.len + top.text.len);
+                        @memcpy(merged[0..text.len], text);
+                        @memcpy(merged[text.len..], top.text);
+                        self.allocator.free(top.text);
+                        top.text = merged;
+                        top.pos = pos;
+                        top.cursor_after = cursor_after;
+                        return;
+                    } else if (pos == top.pos) {
+                        const merged = try self.allocator.alloc(u8, top.text.len + text.len);
+                        @memcpy(merged[0..top.text.len], top.text);
+                        @memcpy(merged[top.text.len..], text);
+                        self.allocator.free(top.text);
+                        top.text = merged;
+                        top.cursor_after = cursor_after;
+                        return;
+                    }
+                }
+            }
+        }
+
         const copy = try self.allocator.dupe(u8, text);
         errdefer self.allocator.free(copy);
         try self.undo_stack.append(self.allocator, .{
@@ -190,13 +273,16 @@ pub const Buffer = struct {
             .text = copy,
             .cursor_before = cursor_before,
             .cursor_after = cursor_after,
+            .group_id = self.allocGroupId(),
+            .mergeable = mergeable,
         });
+        self.undo_break = !mergeable;
     }
 
     pub fn deleteSelection(self: *Buffer) !bool {
         const r = self.selectionRange() orelse return false;
         const before = self.cursor;
-        try self.recordOp(.delete, r.start, self.data.items[r.start..r.end], before, r.start);
+        try self.recordOp(.delete, r.start, self.data.items[r.start..r.end], before, r.start, false);
         try self.applyDeleteRaw(r.start, r.end);
         self.cursor = r.start;
         self.anchor = null;
@@ -206,11 +292,15 @@ pub const Buffer = struct {
 
     pub fn insertText(self: *Buffer, text: []const u8) !void {
         if (text.len == 0) return;
+        const had_sel = self.selectionRange() != null;
+        if (had_sel) self.beginGroup();
+        defer if (had_sel) self.endGroup();
+
         _ = try self.deleteSelection();
         const before = self.cursor;
         const after = before + text.len;
         try self.applyInsertRaw(before, text);
-        try self.recordOp(.insert, before, text, before, after);
+        try self.recordOp(.insert, before, text, before, after, false);
         self.cursor = after;
         self.anchor = null;
         self.desired_col = null;
@@ -219,14 +309,174 @@ pub const Buffer = struct {
     pub fn insertCodepoint(self: *Buffer, cp: u21) !void {
         var buf: [4]u8 = undefined;
         const len = std.unicode.utf8Encode(cp, &buf) catch return;
-        try self.insertText(buf[0..len]);
+        const had_sel = self.selectionRange() != null;
+        if (had_sel) {
+            try self.insertText(buf[0..len]);
+            return;
+        }
+        const before = self.cursor;
+        const after = before + len;
+        try self.applyInsertRaw(before, buf[0..len]);
+        try self.recordOp(.insert, before, buf[0..len], before, after, cp != '\n');
+        self.cursor = after;
+        self.anchor = null;
+        self.desired_col = null;
+    }
+
+    pub fn replaceRange(self: *Buffer, start: usize, end: usize, replacement: []const u8) !void {
+        self.beginGroup();
+        defer self.endGroup();
+
+        if (end > start and end <= self.data.items.len) {
+            const before = self.cursor;
+            try self.recordOp(.delete, start, self.data.items[start..end], before, start, false);
+            try self.applyDeleteRaw(start, end);
+        }
+        if (replacement.len > 0) {
+            try self.applyInsertRaw(start, replacement);
+            try self.recordOp(.insert, start, replacement, start, start + replacement.len, false);
+        }
+        self.cursor = start + replacement.len;
+        self.anchor = null;
+        self.desired_col = null;
     }
 
     pub fn insertTab(self: *Buffer) !void {
+        if (self.selectionRange()) |r| {
+            const start_pos = self.offsetToPos(r.start);
+            const end_pos = self.offsetToPos(r.end);
+            if (start_pos.line != end_pos.line) {
+                try self.indentLines(start_pos.line, end_pos.line, true);
+                return;
+            }
+        }
         try self.insertText("    ");
     }
 
+    pub fn outdent(self: *Buffer) !void {
+        if (self.selectionRange()) |r| {
+            const start_pos = self.offsetToPos(r.start);
+            const end_pos = self.offsetToPos(r.end);
+            try self.indentLines(start_pos.line, end_pos.line, false);
+        } else {
+            const pos = self.offsetToPos(self.cursor);
+            try self.indentLines(pos.line, pos.line, false);
+        }
+    }
+
+    fn indentLines(self: *Buffer, first_line: usize, last_line: usize, add: bool) !void {
+        self.beginGroup();
+        defer self.endGroup();
+
+        const had_sel = self.selectionRange() != null;
+        const orig_start_line = first_line;
+        const orig_end_line = @min(last_line, self.lineCount() - 1);
+
+        // Process from bottom to top so earlier line offsets remain valid
+        var line = orig_end_line;
+        while (true) {
+            const lr = self.lineRange(line);
+            if (add) {
+                try self.applyInsertRaw(lr.start, "    ");
+                try self.recordOp(.insert, lr.start, "    ", self.cursor, lr.start + 4, false);
+                if (self.cursor >= lr.start) self.cursor += 4;
+            } else {
+                const slice = self.data.items[lr.start..lr.end];
+                var remove: usize = 0;
+                if (slice.len > 0 and slice[0] == '\t') {
+                    remove = 1;
+                } else {
+                    while (remove < 4 and remove < slice.len and slice[remove] == ' ') : (remove += 1) {}
+                }
+                if (remove > 0) {
+                    const before = self.cursor;
+                    try self.recordOp(.delete, lr.start, self.data.items[lr.start .. lr.start + remove], before, lr.start, false);
+                    try self.applyDeleteRaw(lr.start, lr.start + remove);
+                    if (self.cursor >= lr.start + remove) {
+                        self.cursor -= remove;
+                    } else if (self.cursor > lr.start) {
+                        self.cursor = lr.start;
+                    }
+                }
+            }
+            if (line == orig_start_line) break;
+            line -= 1;
+        }
+
+        if (had_sel) {
+            self.anchor = self.lineRange(orig_start_line).start;
+            self.cursor = self.lineRange(orig_end_line).end;
+        } else {
+            self.anchor = null;
+        }
+        self.desired_col = null;
+    }
+
+    pub fn duplicateLineOrSelection(self: *Buffer) !void {
+        self.beginGroup();
+        defer self.endGroup();
+
+        if (self.selectionRange()) |r| {
+            const copy = try self.allocator.dupe(u8, self.data.items[r.start..r.end]);
+            defer self.allocator.free(copy);
+            const insert_pos = r.end;
+            try self.applyInsertRaw(insert_pos, copy);
+            try self.recordOp(.insert, insert_pos, copy, self.cursor, insert_pos + copy.len, false);
+            self.anchor = insert_pos;
+            self.cursor = insert_pos + copy.len;
+            self.desired_col = null;
+            return;
+        }
+
+        const pos = self.offsetToPos(self.cursor);
+        const lr = self.lineRange(pos.line);
+        const line_copy = try self.allocator.alloc(u8, (lr.end - lr.start) + 1);
+        defer self.allocator.free(line_copy);
+        line_copy[0] = '\n';
+        @memcpy(line_copy[1..], self.data.items[lr.start..lr.end]);
+
+        const insert_pos = lr.end;
+        const new_cursor = insert_pos + 1 + @min(self.cursor - lr.start, lr.end - lr.start);
+        try self.applyInsertRaw(insert_pos, line_copy);
+        try self.recordOp(.insert, insert_pos, line_copy, self.cursor, new_cursor, false);
+        self.cursor = new_cursor;
+        self.anchor = null;
+        self.desired_col = null;
+    }
+
+    pub fn deleteCurrentLines(self: *Buffer) !void {
+        self.beginGroup();
+        defer self.endGroup();
+
+        const LineSpan = struct { first: usize, last: usize };
+        const lines: LineSpan = if (self.selectionRange()) |r|
+            .{ .first = self.offsetToPos(r.start).line, .last = self.offsetToPos(r.end).line }
+        else blk: {
+            const l = self.offsetToPos(self.cursor).line;
+            break :blk .{ .first = l, .last = l };
+        };
+
+        var start = self.lineRange(lines.first).start;
+        var end = self.lineRange(lines.last).end;
+        if (end < self.data.items.len and self.data.items[end] == '\n') {
+            end += 1;
+        } else if (start > 0 and self.data.items[start - 1] == '\n') {
+            start -= 1;
+        }
+
+        if (end <= start) return;
+        const before = self.cursor;
+        try self.recordOp(.delete, start, self.data.items[start..end], before, start, false);
+        try self.applyDeleteRaw(start, end);
+        self.cursor = @min(start, self.data.items.len);
+        self.anchor = null;
+        self.desired_col = null;
+    }
+
     pub fn insertNewlineAutoIndent(self: *Buffer) !void {
+        self.beginGroup();
+        defer self.endGroup();
+
         _ = try self.deleteSelection();
         const pos = self.offsetToPos(self.cursor);
         const line = self.lineSlice(pos.line);
@@ -239,7 +489,14 @@ pub const Buffer = struct {
         defer out.deinit(self.allocator);
         try out.append(self.allocator, '\n');
         try out.appendSlice(self.allocator, line[0..take]);
-        try self.insertText(out.items);
+
+        const before = self.cursor;
+        const after = before + out.items.len;
+        try self.applyInsertRaw(before, out.items);
+        try self.recordOp(.insert, before, out.items, before, after, false);
+        self.cursor = after;
+        self.anchor = null;
+        self.desired_col = null;
     }
 
     pub fn backspace(self: *Buffer) !void {
@@ -247,7 +504,8 @@ pub const Buffer = struct {
         if (self.cursor == 0) return;
         const prev = prevUtf8Boundary(self.data.items, self.cursor);
         const before = self.cursor;
-        try self.recordOp(.delete, prev, self.data.items[prev..before], before, prev);
+        const mergeable = (before - prev <= 4 and self.data.items[prev] != '\n');
+        try self.recordOp(.delete, prev, self.data.items[prev..before], before, prev, mergeable);
         try self.applyDeleteRaw(prev, before);
         self.cursor = prev;
         self.desired_col = null;
@@ -258,40 +516,50 @@ pub const Buffer = struct {
         if (self.cursor >= self.data.items.len) return;
         const next = nextUtf8Boundary(self.data.items, self.cursor);
         const before = self.cursor;
-        try self.recordOp(.delete, before, self.data.items[before..next], before, before);
+        const mergeable = (next - before <= 4 and self.data.items[before] != '\n');
+        try self.recordOp(.delete, before, self.data.items[before..next], before, before, mergeable);
         try self.applyDeleteRaw(before, next);
         self.desired_col = null;
     }
 
     pub fn undo(self: *Buffer) !bool {
         if (self.undo_stack.items.len == 0) return false;
-        const op = self.undo_stack.pop().?;
-        switch (op.kind) {
-            .insert => try self.applyDeleteRaw(op.pos, op.pos + op.text.len),
-            .delete => try self.applyInsertRaw(op.pos, op.text),
+        self.undo_break = true;
+        const target_group = self.undo_stack.items[self.undo_stack.items.len - 1].group_id;
+        while (self.undo_stack.items.len > 0 and self.undo_stack.items[self.undo_stack.items.len - 1].group_id == target_group) {
+            const op = self.undo_stack.pop().?;
+            switch (op.kind) {
+                .insert => try self.applyDeleteRaw(op.pos, op.pos + op.text.len),
+                .delete => try self.applyInsertRaw(op.pos, op.text),
+            }
+            self.cursor = @min(op.cursor_before, self.data.items.len);
+            try self.redo_stack.append(self.allocator, op);
         }
-        self.cursor = @min(op.cursor_before, self.data.items.len);
         self.anchor = null;
         self.desired_col = null;
-        try self.redo_stack.append(self.allocator, op);
         return true;
     }
 
     pub fn redo(self: *Buffer) !bool {
         if (self.redo_stack.items.len == 0) return false;
-        const op = self.redo_stack.pop().?;
-        switch (op.kind) {
-            .insert => try self.applyInsertRaw(op.pos, op.text),
-            .delete => try self.applyDeleteRaw(op.pos, op.pos + op.text.len),
+        self.undo_break = true;
+        const target_group = self.redo_stack.items[self.redo_stack.items.len - 1].group_id;
+        while (self.redo_stack.items.len > 0 and self.redo_stack.items[self.redo_stack.items.len - 1].group_id == target_group) {
+            const op = self.redo_stack.pop().?;
+            switch (op.kind) {
+                .insert => try self.applyInsertRaw(op.pos, op.text),
+                .delete => try self.applyDeleteRaw(op.pos, op.pos + op.text.len),
+            }
+            self.cursor = @min(op.cursor_after, self.data.items.len);
+            try self.undo_stack.append(self.allocator, op);
         }
-        self.cursor = @min(op.cursor_after, self.data.items.len);
         self.anchor = null;
         self.desired_col = null;
-        try self.undo_stack.append(self.allocator, op);
         return true;
     }
 
     fn updateAnchorForMove(self: *Buffer, extend: bool) void {
+        self.undo_break = true;
         if (extend) {
             if (self.anchor == null) self.anchor = self.cursor;
         } else {
@@ -305,6 +573,7 @@ pub const Buffer = struct {
                 self.cursor = r.start;
                 self.anchor = null;
                 self.desired_col = null;
+                self.undo_break = true;
                 return;
             }
         }
@@ -321,6 +590,7 @@ pub const Buffer = struct {
                 self.cursor = r.end;
                 self.anchor = null;
                 self.desired_col = null;
+                self.undo_break = true;
                 return;
             }
         }
@@ -399,6 +669,7 @@ pub const Buffer = struct {
     }
 
     pub fn selectAll(self: *Buffer) void {
+        self.undo_break = true;
         self.anchor = 0;
         self.cursor = self.data.items.len;
         self.desired_col = null;
@@ -469,10 +740,51 @@ pub const Buffer = struct {
         return false;
     }
 
+    pub fn replaceCurrentOrNext(self: *Buffer, query: []const u8, replacement: []const u8) !bool {
+        if (query.len == 0) return false;
+        if (self.selectionRange()) |r| {
+            if (std.mem.eql(u8, self.data.items[r.start..r.end], query)) {
+                try self.replaceRange(r.start, r.end, replacement);
+                _ = self.findNext(query);
+                return true;
+            }
+        }
+        if (self.findNext(query)) {
+            if (self.selectionRange()) |r| {
+                try self.replaceRange(r.start, r.end, replacement);
+                _ = self.findNext(query);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    pub fn replaceAll(self: *Buffer, query: []const u8, replacement: []const u8) !usize {
+        if (query.len == 0) return 0;
+        self.beginGroup();
+        defer self.endGroup();
+
+        var count: usize = 0;
+        var pos: usize = 0;
+        while (std.mem.indexOfPos(u8, self.data.items, pos, query)) |idx| {
+            try self.recordOp(.delete, idx, self.data.items[idx .. idx + query.len], self.cursor, idx, false);
+            try self.applyDeleteRaw(idx, idx + query.len);
+            if (replacement.len > 0) {
+                try self.applyInsertRaw(idx, replacement);
+                try self.recordOp(.insert, idx, replacement, idx, idx + replacement.len, false);
+            }
+            pos = idx + replacement.len;
+            self.cursor = pos;
+            count += 1;
+        }
+        self.anchor = null;
+        self.desired_col = null;
+        return count;
+    }
+
     pub fn loadFromPath(self: *Buffer, io: std.Io, path: []const u8) !void {
         const cwd = std.Io.Dir.cwd();
 
-        // Check if directory first
         if (cwd.openDir(io, path, .{ .iterate = true })) |dir_val| {
             var dir = dir_val;
             defer dir.close(io);
@@ -603,28 +915,59 @@ fn isTokenSep(b: u8) bool {
     };
 }
 
-test "buffer insert, undo, redo and dirty tracking" {
+test "buffer grouped undo/redo coalesces typing by words" {
     var b = try Buffer.init(std.testing.allocator);
     defer b.deinit();
 
-    try std.testing.expect(!b.isDirty());
-    try b.insertText("hello");
-    try std.testing.expect(b.isDirty());
-    try std.testing.expectEqualStrings("hello", b.data.items);
-
-    try b.insertText(" world");
+    for ("hello world") |ch| {
+        try b.insertCodepoint(ch);
+    }
     try std.testing.expectEqualStrings("hello world", b.data.items);
 
     try std.testing.expect(try b.undo());
-    try std.testing.expectEqualStrings("hello", b.data.items);
-    try std.testing.expect(b.isDirty());
+    try std.testing.expectEqualStrings("hello ", b.data.items);
 
     try std.testing.expect(try b.undo());
     try std.testing.expectEqualStrings("", b.data.items);
     try std.testing.expect(!b.isDirty());
 
     try std.testing.expect(try b.redo());
-    try std.testing.expectEqualStrings("hello", b.data.items);
+    try std.testing.expectEqualStrings("hello ", b.data.items);
+    try std.testing.expect(try b.redo());
+    try std.testing.expectEqualStrings("hello world", b.data.items);
+}
+
+test "buffer block indent, outdent, duplicate, delete line, and replaceAll" {
+    var b = try Buffer.init(std.testing.allocator);
+    defer b.deinit();
+
+    try b.setTextRaw("one\ntwo\nthree");
+    b.anchor = 0;
+    b.cursor = 7;
+    try b.insertTab();
+    try std.testing.expectEqualStrings("    one\n    two\nthree", b.data.items);
+
+    try b.outdent();
+    try std.testing.expectEqualStrings("one\ntwo\nthree", b.data.items);
+
+    // Undo restores the indented block in one step
+    try std.testing.expect(try b.undo());
+    try std.testing.expectEqualStrings("    one\n    two\nthree", b.data.items);
+
+    try b.setTextRaw("foo bar foo");
+    const n = try b.replaceAll("foo", "baz");
+    try std.testing.expectEqual(@as(usize, 2), n);
+    try std.testing.expectEqualStrings("baz bar baz", b.data.items);
+    try std.testing.expect(try b.undo());
+    try std.testing.expectEqualStrings("foo bar foo", b.data.items);
+
+    try b.setTextRaw("alpha\nbeta");
+    b.cursor = 2;
+    try b.duplicateLineOrSelection();
+    try std.testing.expectEqualStrings("alpha\nalpha\nbeta", b.data.items);
+
+    try b.deleteCurrentLines();
+    try std.testing.expectEqualStrings("alpha\nbeta", b.data.items);
 }
 
 test "buffer search and tokenAtCursor" {

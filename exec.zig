@@ -102,6 +102,152 @@ pub fn runShellCommand(allocator: std.mem.Allocator, cmd: []const u8, max_bytes:
     return out.toOwnedSlice(allocator);
 }
 
+pub const PipeResult = struct {
+    output: []u8,
+    exit_code: i32,
+};
+
+pub fn runShellWithStdin(
+    allocator: std.mem.Allocator,
+    cmd: []const u8,
+    stdin_data: []const u8,
+    max_bytes: usize,
+) !PipeResult {
+    const cmd_z = try allocator.allocSentinel(u8, cmd.len, 0);
+    defer allocator.free(cmd_z);
+    @memcpy(cmd_z[0..cmd.len], cmd);
+
+    var in_pipe: [2]c_int = undefined;
+    var out_pipe: [2]c_int = undefined;
+    if (std.c.pipe(&in_pipe) != 0) return error.PipeFailed;
+    if (std.c.pipe(&out_pipe) != 0) {
+        _ = std.c.close(in_pipe[0]);
+        _ = std.c.close(in_pipe[1]);
+        return error.PipeFailed;
+    }
+
+    const pid = std.c.fork();
+    if (pid < 0) {
+        _ = std.c.close(in_pipe[0]);
+        _ = std.c.close(in_pipe[1]);
+        _ = std.c.close(out_pipe[0]);
+        _ = std.c.close(out_pipe[1]);
+        return error.ForkFailed;
+    }
+
+    if (pid == 0) {
+        _ = std.c.close(in_pipe[1]);
+        _ = std.c.close(out_pipe[0]);
+        _ = std.c.dup2(in_pipe[0], posix.STDIN_FILENO);
+        _ = std.c.dup2(out_pipe[1], posix.STDOUT_FILENO);
+        _ = std.c.dup2(out_pipe[1], posix.STDERR_FILENO);
+        _ = std.c.close(in_pipe[0]);
+        _ = std.c.close(out_pipe[1]);
+
+        var argv = [_:null]?[*:0]const u8{
+            "/bin/sh",
+            "-c",
+            cmd_z.ptr,
+            null,
+        };
+        _ = execvp("/bin/sh", &argv);
+        std.c._exit(127);
+    }
+
+    _ = std.c.close(in_pipe[0]);
+    _ = std.c.close(out_pipe[1]);
+
+    // Set both parent ends non-blocking to avoid deadlocks when piping large buffers
+    setNonBlocking(in_pipe[1]);
+    setNonBlocking(out_pipe[0]);
+
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+
+    var write_fd: c_int = in_pipe[1];
+    var read_fd: c_int = out_pipe[0];
+    var written: usize = 0;
+
+    if (stdin_data.len == 0) {
+        _ = std.c.close(write_fd);
+        write_fd = -1;
+    }
+
+    var buf: [4096]u8 = undefined;
+    while (write_fd >= 0 or read_fd >= 0) {
+        var pfds: [2]posix.pollfd = undefined;
+        var count: usize = 0;
+        var w_idx: ?usize = null;
+        var r_idx: ?usize = null;
+
+        if (write_fd >= 0) {
+            w_idx = count;
+            pfds[count] = .{ .fd = write_fd, .events = posix.POLL.OUT, .revents = 0 };
+            count += 1;
+        }
+        if (read_fd >= 0) {
+            r_idx = count;
+            pfds[count] = .{ .fd = read_fd, .events = posix.POLL.IN, .revents = 0 };
+            count += 1;
+        }
+
+        _ = posix.poll(pfds[0..count], 200) catch continue;
+
+        if (w_idx) |wi| {
+            const rev = pfds[wi].revents;
+            if ((rev & (posix.POLL.ERR | posix.POLL.HUP | posix.POLL.NVAL)) != 0) {
+                _ = std.c.close(write_fd);
+                write_fd = -1;
+            } else if ((rev & posix.POLL.OUT) != 0) {
+                const n = std.c.write(write_fd, stdin_data.ptr + written, stdin_data.len - written);
+                if (n > 0) {
+                    written += @intCast(n);
+                    if (written >= stdin_data.len) {
+                        _ = std.c.close(write_fd);
+                        write_fd = -1;
+                    }
+                } else {
+                    _ = std.c.close(write_fd);
+                    write_fd = -1;
+                }
+            }
+        }
+
+        if (r_idx) |ri| {
+            const rev = pfds[ri].revents;
+            if ((rev & (posix.POLL.IN | posix.POLL.HUP | posix.POLL.ERR)) != 0) {
+                const n = std.c.read(read_fd, &buf, buf.len);
+                if (n > 0) {
+                    if (out.items.len < max_bytes) {
+                        const take = @min(@as(usize, @intCast(n)), max_bytes - out.items.len);
+                        try out.appendSlice(allocator, buf[0..take]);
+                    }
+                } else {
+                    _ = std.c.close(read_fd);
+                    read_fd = -1;
+                }
+            }
+        }
+    }
+
+    var status: c_int = 0;
+    _ = std.c.waitpid(pid, &status, 0);
+    const exit_code: i32 = if ((status & 0x7f) == 0) (status >> 8) & 0xff else 1;
+
+    return .{
+        .output = try out.toOwnedSlice(allocator),
+        .exit_code = exit_code,
+    };
+}
+
+fn setNonBlocking(fd: c_int) void {
+    const flags = std.c.fcntl(fd, posix.F.GETFL);
+    if (flags >= 0) {
+        const nonblock: c_int = @bitCast(posix.O{ .NONBLOCK = true });
+        _ = std.c.fcntl(fd, posix.F.SETFL, flags | nonblock);
+    }
+}
+
 pub fn writeStdinToCommand(argv_slices: []const []const u8, input: []const u8) bool {
     var pipefd: [2]c_int = undefined;
     if (std.c.pipe(&pipefd) != 0) return false;
@@ -230,4 +376,11 @@ test "parseFileTarget extracts path, line and col" {
     const c = parseFileTarget("README.md");
     try std.testing.expectEqualStrings("README.md", c.path);
     try std.testing.expectEqual(@as(?usize, null), c.line);
+}
+
+test "runShellWithStdin pipes data through command" {
+    const res = try runShellWithStdin(std.testing.allocator, "tr a-z A-Z", "hello plain\n", 1024);
+    defer std.testing.allocator.free(res.output);
+    try std.testing.expectEqual(@as(i32, 0), res.exit_code);
+    try std.testing.expectEqualStrings("HELLO PLAIN\n", res.output);
 }

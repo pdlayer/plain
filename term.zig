@@ -75,6 +75,7 @@ fn handleSigwinch(_: std.c.SIG) callconv(.c) void {
 pub const Terminal = struct {
     allocator: std.mem.Allocator,
     tty_fd: posix.fd_t,
+    owns_tty_fd: bool = false,
     orig_termios: posix.termios,
     raw_enabled: bool = false,
     size: Size = .{ .cols = 80, .rows = 24 },
@@ -83,12 +84,23 @@ pub const Terminal = struct {
     in_paste: bool = false,
 
     pub fn init(allocator: std.mem.Allocator) !Terminal {
-        const fd: posix.fd_t = posix.STDIN_FILENO;
+        var fd: posix.fd_t = posix.STDIN_FILENO;
+        var owns_fd = false;
+        if (std.c.isatty(fd) == 0) {
+            const opened = std.c.open("/dev/tty", .{ .ACCMODE = .RDWR }, @as(std.c.mode_t, 0));
+            if (opened < 0) return error.NotATerminal;
+            fd = opened;
+            owns_fd = true;
+        }
+        errdefer if (owns_fd) {
+            _ = std.c.close(fd);
+        };
         const orig = try posix.tcgetattr(fd);
 
         var term = Terminal{
             .allocator = allocator,
             .tty_fd = fd,
+            .owns_tty_fd = owns_fd,
             .orig_termios = orig,
         };
         try term.enableRawMode();
@@ -103,6 +115,10 @@ pub const Terminal = struct {
         if (self.raw_enabled) {
             posix.tcsetattr(self.tty_fd, .FLUSH, self.orig_termios) catch {};
             self.raw_enabled = false;
+        }
+        if (self.owns_tty_fd) {
+            _ = std.c.close(self.tty_fd);
+            self.owns_tty_fd = false;
         }
         self.in_buf.deinit(self.allocator);
         self.paste_buf.deinit(self.allocator);

@@ -19,6 +19,10 @@ const FocusTarget = enum {
     body,
     tag,
     search,
+    replace_find,
+    replace_with,
+    goto_line,
+    pipe_cmd,
 };
 
 const DragMode = union(enum) {
@@ -61,6 +65,9 @@ pub const Editor = struct {
     layout: Layout,
     clipboard: Clipboard,
     search_buf: Buffer,
+    replace_buf: Buffer,
+    goto_buf: Buffer,
+    pipe_buf: Buffer,
     focus: FocusTarget = .body,
     show_lines: bool = false,
     running: bool = true,
@@ -70,7 +77,7 @@ pub const Editor = struct {
     status_msg: [256]u8 = undefined,
     status_len: usize = 0,
 
-    pub fn init(allocator: std.mem.Allocator, io: std.Io, files: []const []const u8) !Editor {
+    pub fn init(allocator: std.mem.Allocator, io: std.Io, files: []const []const u8, stdin_data: ?[]const u8) !Editor {
         var terminal = try term.Terminal.init(allocator);
         errdefer terminal.deinit();
 
@@ -82,6 +89,12 @@ pub const Editor = struct {
 
         var search_buf = try Buffer.init(allocator);
         errdefer search_buf.deinit();
+        var replace_buf = try Buffer.init(allocator);
+        errdefer replace_buf.deinit();
+        var goto_buf = try Buffer.init(allocator);
+        errdefer goto_buf.deinit();
+        var pipe_buf = try Buffer.init(allocator);
+        errdefer pipe_buf.deinit();
 
         var ed = Editor{
             .allocator = allocator,
@@ -91,15 +104,25 @@ pub const Editor = struct {
             .layout = layout,
             .clipboard = Clipboard.init(allocator),
             .search_buf = search_buf,
+            .replace_buf = replace_buf,
+            .goto_buf = goto_buf,
+            .pipe_buf = pipe_buf,
         };
 
-        if (files.len == 0) {
+        if (stdin_data) |data| {
+            const pane = try ed.layout.addColumn("+stdin");
+            try pane.body.setTextRaw(data);
+        }
+
+        if (files.len == 0 and stdin_data == null) {
             _ = try ed.layout.addColumn("");
         } else {
             for (files, 0..) |path, i| {
-                const pane = if (i == 0)
+                const pane = if (ed.layout.columns.items.len == 0)
                     try ed.layout.addColumn(path)
-                else if (i == 1 and files.len <= 2)
+                else if (i == 0 and stdin_data != null)
+                    try ed.layout.addColumn(path)
+                else if (i == 1 and files.len <= 2 and stdin_data == null)
                     try ed.layout.addColumn(path)
                 else
                     try ed.layout.addPaneToColumn(ed.layout.columns.items.len - 1, path);
@@ -115,6 +138,9 @@ pub const Editor = struct {
     }
 
     pub fn deinit(self: *Editor) void {
+        self.pipe_buf.deinit();
+        self.goto_buf.deinit();
+        self.replace_buf.deinit();
         self.search_buf.deinit();
         self.clipboard.deinit();
         self.layout.deinit();
@@ -164,33 +190,87 @@ pub const Editor = struct {
         }
     }
 
-    fn focusedBuffer(self: *Editor) ?*Buffer {
-        if (self.focus == .search) return &self.search_buf;
-        const pane = self.layout.activePane() orelse return null;
-        return if (self.focus == .tag) &pane.tag else &pane.body;
+    fn hasBottomBar(self: *const Editor) bool {
+        return switch (self.focus) {
+            .search, .replace_find, .replace_with, .goto_line, .pipe_cmd => true,
+            .body, .tag => false,
+        };
     }
 
-    fn handleKey(self: *Editor, ke: term.KeyEvent) !void {
-        // Search bar mode
-        if (self.focus == .search) {
-            switch (ke.key) {
-                .escape => {
-                    self.focus = .body;
-                    self.setStatus("");
-                    return;
-                },
-                .enter => {
-                    if (self.layout.activePane()) |p| {
-                        if (p.body.findNext(self.search_buf.data.items)) {
-                            p.ensureCursorVisible(self.show_lines);
-                            self.setStatus("Match found");
-                        } else {
-                            self.setStatus("No match");
+    fn focusedBuffer(self: *Editor) ?*Buffer {
+        return switch (self.focus) {
+            .search, .replace_find => &self.search_buf,
+            .replace_with => &self.replace_buf,
+            .goto_line => &self.goto_buf,
+            .pipe_cmd => &self.pipe_buf,
+            .tag => if (self.layout.activePane()) |p| &p.tag else null,
+            .body => if (self.layout.activePane()) |p| &p.body else null,
+        };
+    }
+
+    fn handlePromptKey(self: *Editor, ke: term.KeyEvent) !bool {
+        if (!self.hasBottomBar()) return false;
+        const prompt_buf = self.focusedBuffer() orelse return true;
+
+        switch (ke.key) {
+            .escape => {
+                self.focus = .body;
+                self.setStatus("");
+                return true;
+            },
+            .tab => {
+                if (self.focus == .replace_find) {
+                    self.focus = .replace_with;
+                    self.replace_buf.selectAll();
+                } else if (self.focus == .replace_with) {
+                    self.focus = .replace_find;
+                    self.search_buf.selectAll();
+                }
+                return true;
+            },
+            .enter => {
+                switch (self.focus) {
+                    .search => {
+                        if (self.layout.activePane()) |p| {
+                            if (p.body.findNext(self.search_buf.data.items)) {
+                                p.ensureCursorVisible(self.show_lines);
+                                self.setStatus("Match found");
+                            } else {
+                                self.setStatus("No match");
+                            }
                         }
-                    }
-                    return;
-                },
-                .up => {
+                    },
+                    .replace_find => {
+                        self.focus = .replace_with;
+                        self.replace_buf.selectAll();
+                    },
+                    .replace_with => {
+                        if (self.layout.activePane()) |p| {
+                            if (try p.body.replaceCurrentOrNext(self.search_buf.data.items, self.replace_buf.data.items)) {
+                                p.warn_unsaved = false;
+                                p.ensureCursorVisible(self.show_lines);
+                                self.setStatus("Replaced match");
+                            } else {
+                                self.setStatus("No match");
+                            }
+                        }
+                    },
+                    .goto_line => {
+                        try self.executeGotoLine();
+                    },
+                    .pipe_cmd => {
+                        const cmd = std.mem.trim(u8, self.pipe_buf.data.items, " \t\r\n");
+                        self.focus = .body;
+                        if (cmd.len > 0) {
+                            try self.pipeActiveThroughCommand(cmd);
+                        }
+                    },
+                    else => {},
+                }
+                return true;
+            },
+            .up => {
+                if (self.focus == .search or self.focus == .replace_find or self.focus == .replace_with) {
                     if (self.layout.activePane()) |p| {
                         if (p.body.findPrev(self.search_buf.data.items)) {
                             p.ensureCursorVisible(self.show_lines);
@@ -199,9 +279,11 @@ pub const Editor = struct {
                             self.setStatus("No match");
                         }
                     }
-                    return;
-                },
-                .down => {
+                }
+                return true;
+            },
+            .down => {
+                if (self.focus == .search or self.focus == .replace_find or self.focus == .replace_with) {
                     if (self.layout.activePane()) |p| {
                         if (p.body.findNext(self.search_buf.data.items)) {
                             p.ensureCursorVisible(self.show_lines);
@@ -210,37 +292,98 @@ pub const Editor = struct {
                             self.setStatus("No match");
                         }
                     }
-                    return;
-                },
-                .backspace => {
-                    try self.search_buf.backspace();
-                    return;
-                },
-                .delete => {
-                    try self.search_buf.deleteForward();
-                    return;
-                },
-                .left => {
-                    self.search_buf.moveLeft(ke.mods.shift);
-                    return;
-                },
-                .right => {
-                    self.search_buf.moveRight(ke.mods.shift);
-                    return;
-                },
-                .char => |cp| {
-                    if (ke.mods.ctrl and cp == 'f') {
+                }
+                return true;
+            },
+            .backspace => {
+                try prompt_buf.backspace();
+                return true;
+            },
+            .delete => {
+                try prompt_buf.deleteForward();
+                return true;
+            },
+            .left => {
+                prompt_buf.moveLeft(ke.mods.shift);
+                return true;
+            },
+            .right => {
+                prompt_buf.moveRight(ke.mods.shift);
+                return true;
+            },
+            .home => {
+                prompt_buf.moveHome(ke.mods.shift);
+                return true;
+            },
+            .end => {
+                prompt_buf.moveEnd(ke.mods.shift);
+                return true;
+            },
+            .char => |cp| {
+                if (ke.mods.ctrl) {
+                    if (cp == 'f' or cp == 'h' or cp == 'g' or cp == 'p') {
                         self.focus = .body;
-                        return;
+                        return true;
                     }
-                    if (!ke.mods.ctrl and !ke.mods.alt) {
-                        try self.search_buf.insertCodepoint(cp);
+                    if (cp == 'a' and (self.focus == .replace_find or self.focus == .replace_with)) {
+                        if (self.layout.activePane()) |p| {
+                            const count = try p.body.replaceAll(self.search_buf.data.items, self.replace_buf.data.items);
+                            if (count > 0) p.warn_unsaved = false;
+                            p.ensureCursorVisible(self.show_lines);
+                            self.setStatusFmt("Replaced {d} occurrence(s)", .{count});
+                            self.focus = .body;
+                        }
+                        return true;
                     }
-                    return;
-                },
-                else => return,
-            }
+                    if (cp == 'a') {
+                        prompt_buf.selectAll();
+                        return true;
+                    }
+                    if (cp == 'v') {
+                        try self.actionPaste();
+                        return true;
+                    }
+                    return true;
+                }
+                if (!ke.mods.alt) {
+                    try prompt_buf.insertCodepoint(cp);
+                }
+                return true;
+            },
+            else => return true,
         }
+    }
+
+    fn executeGotoLine(self: *Editor) !void {
+        const raw = std.mem.trim(u8, self.goto_buf.data.items, " \t\r\n");
+        self.focus = .body;
+        if (raw.len == 0) return;
+        const pane = self.layout.activePane() orelse return;
+
+        var line_num: usize = 1;
+        var col_num: usize = 1;
+        if (std.mem.indexOfScalar(u8, raw, ':')) |colon| {
+            line_num = std.fmt.parseInt(usize, raw[0..colon], 10) catch {
+                self.setStatus("Invalid line number");
+                return;
+            };
+            col_num = std.fmt.parseInt(usize, raw[colon + 1 ..], 10) catch 1;
+        } else {
+            line_num = std.fmt.parseInt(usize, raw, 10) catch {
+                self.setStatus("Invalid line number");
+                return;
+            };
+        }
+
+        const ln = if (line_num > 0) line_num - 1 else 0;
+        const cl = if (col_num > 0) col_num - 1 else 0;
+        pane.body.setCursorLineCol(ln, cl, false);
+        pane.ensureCursorVisible(self.show_lines);
+        self.setStatusFmt("Line {d}", .{ln + 1});
+    }
+
+    fn handleKey(self: *Editor, ke: term.KeyEvent) !void {
+        if (try self.handlePromptKey(ke)) return;
 
         // Global / editor shortcuts
         if (ke.mods.ctrl and !ke.mods.alt) {
@@ -299,6 +442,49 @@ pub const Editor = struct {
                         self.focus = .search;
                         self.search_buf.selectAll();
                         self.setStatus("Find (Enter: next, Up: prev, Esc: close)");
+                        return;
+                    },
+                    'h' => {
+                        self.warn_exit = false;
+                        self.focus = .replace_find;
+                        self.search_buf.selectAll();
+                        self.setStatus("Replace (Tab: switch, Enter: next, Ctrl+A: all, Esc: close)");
+                        return;
+                    },
+                    'g' => {
+                        self.warn_exit = false;
+                        self.focus = .goto_line;
+                        self.goto_buf.selectAll();
+                        self.setStatus("Go to line[:col]");
+                        return;
+                    },
+                    'p' => {
+                        self.warn_exit = false;
+                        self.focus = .pipe_cmd;
+                        self.pipe_buf.selectAll();
+                        self.setStatus("Pipe selection (or buffer) through shell command");
+                        return;
+                    },
+                    'd' => {
+                        self.warn_exit = false;
+                        if (self.focus == .body) {
+                            if (self.layout.activePane()) |p| {
+                                try p.body.duplicateLineOrSelection();
+                                p.warn_unsaved = false;
+                                p.ensureCursorVisible(self.show_lines);
+                            }
+                        }
+                        return;
+                    },
+                    'k' => {
+                        self.warn_exit = false;
+                        if (self.focus == .body) {
+                            if (self.layout.activePane()) |p| {
+                                try p.body.deleteCurrentLines();
+                                p.warn_unsaved = false;
+                                p.ensureCursorVisible(self.show_lines);
+                            }
+                        }
                         return;
                     },
                     'n' => {
@@ -447,7 +633,11 @@ pub const Editor = struct {
             },
             .tab => {
                 if (self.focus == .body) {
-                    try buf.insertTab();
+                    if (ke.mods.shift) {
+                        try buf.outdent();
+                    } else {
+                        try buf.insertTab();
+                    }
                     pane.warn_unsaved = false;
                 } else {
                     self.focus = .body;
@@ -494,7 +684,7 @@ pub const Editor = struct {
     }
 
     fn handleMouse(self: *Editor, me: term.MouseEvent) !void {
-        self.layout.compute(self.screen.width, self.screen.height, self.focus == .search);
+        self.layout.compute(self.screen.width, self.screen.height, self.hasBottomBar());
 
         switch (me.kind) {
             .scroll_up, .scroll_down => {
@@ -819,7 +1009,22 @@ pub const Editor = struct {
         try self.runCommandIntoOutput(cmd);
     }
 
-    fn runCommandIntoOutput(self: *Editor, cmd: []const u8) !void {
+    fn runCommandIntoOutput(self: *Editor, raw_cmd: []const u8) !void {
+        const trimmed = std.mem.trim(u8, raw_cmd, " \t\r\n");
+        if (trimmed.len == 0) return;
+
+        // Acme-style pipe: leading '|' pipes selection (or entire buffer) through shell command
+        if (trimmed[0] == '|') {
+            const pipe_cmd = std.mem.trim(u8, trimmed[1..], " \t\r\n");
+            if (pipe_cmd.len == 0) {
+                self.setStatus("Empty pipe command");
+                return;
+            }
+            try self.pipeActiveThroughCommand(pipe_cmd);
+            return;
+        }
+
+        const cmd = trimmed;
         self.setStatusFmt("Running: {s}", .{cmd});
         const output = exec.runShellCommand(self.allocator, cmd, 2 * 1024 * 1024) catch |err| {
             self.setStatusFmt("Exec failed: {s}", .{@errorName(err)});
@@ -827,6 +1032,37 @@ pub const Editor = struct {
         };
         defer self.allocator.free(output);
 
+        try self.showOutputPane(output);
+        self.setStatusFmt("Done: {s} ({d} bytes)", .{ cmd, output.len });
+    }
+
+    fn pipeActiveThroughCommand(self: *Editor, cmd: []const u8) !void {
+        const pane = self.layout.activePane() orelse return;
+        const range = pane.body.selectionRange() orelse buffer_mod.Range{
+            .start = 0,
+            .end = pane.body.data.items.len,
+        };
+        const input = pane.body.data.items[range.start..range.end];
+        const res = exec.runShellWithStdin(self.allocator, cmd, input, 4 * 1024 * 1024) catch |err| {
+            self.setStatusFmt("Pipe failed: {s}", .{@errorName(err)});
+            return;
+        };
+        defer self.allocator.free(res.output);
+
+        if (res.exit_code != 0) {
+            try self.showOutputPane(res.output);
+            self.setStatusFmt("Pipe failed (exit {d}): {s}", .{ res.exit_code, cmd });
+            return;
+        }
+
+        try pane.body.replaceRange(range.start, range.end, res.output);
+        pane.warn_unsaved = false;
+        pane.ensureCursorVisible(self.show_lines);
+        self.focus = .body;
+        self.setStatusFmt("Piped through: {s} ({d} bytes)", .{ cmd, res.output.len });
+    }
+
+    fn showOutputPane(self: *Editor, output: []const u8) !void {
         const out_tag = "+Output";
         const out_pane = if (self.layout.findPaneByPath(out_tag)) |found| blk: {
             self.layout.active_col = found.col;
@@ -844,7 +1080,6 @@ pub const Editor = struct {
         out_pane.scroll_y = 0;
         out_pane.scroll_x = 0;
         self.focus = .body;
-        self.setStatusFmt("Done: {s} ({d} bytes)", .{ cmd, output.len });
     }
 
     fn actionOpenUnderCursor(self: *Editor) !void {
@@ -897,14 +1132,14 @@ pub const Editor = struct {
     }
 
     fn render(self: *Editor) !void {
-        const has_search = (self.focus == .search);
-        self.layout.compute(self.screen.width, self.screen.height, has_search);
+        const has_bottom = self.hasBottomBar();
+        self.layout.compute(self.screen.width, self.screen.height, has_bottom);
         self.screen.clear();
 
         self.renderGlobalBar();
         self.renderColumns();
-        if (has_search) {
-            self.renderSearchBar();
+        if (has_bottom) {
+            self.renderBottomBar();
         }
         self.updateCursor();
 
@@ -1037,17 +1272,22 @@ pub const Editor = struct {
     }
 
     fn renderPaneBody(self: *Editor, pane: *Pane, is_active: bool) void {
-        _ = is_active;
         const r = pane.body_rect;
         if (r.w == 0 or r.h == 0) return;
 
         const normal_style = Style{};
         const sel_style = Style{ .reverse = true };
+        const match_style = Style{ .underline = true, .bold = true };
         const gutter_style = Style{ .dim = true };
         const gutter_w: u16 = if (self.show_lines) pane.gutterWidth() else 0;
         const text_x = r.x + gutter_w;
         const text_w: u16 = if (r.w > gutter_w) r.w - gutter_w else 0;
         const sel = pane.body.selectionRange();
+        const highlight_query: []const u8 = if (is_active and
+            (self.focus == .search or self.focus == .replace_find or self.focus == .replace_with))
+            self.search_buf.data.items
+        else
+            "";
 
         var row: u16 = 0;
         while (row < r.h) : (row += 1) {
@@ -1079,12 +1319,14 @@ pub const Editor = struct {
             var col_idx: u16 = 0;
             var i: usize = 0;
             while (i < slice.len and col_idx < text_w) {
-                const byte_pos = lr.start + start_in_line + i;
+                const line_byte = start_in_line + i;
+                const byte_pos = lr.start + line_byte;
                 const len = std.unicode.utf8ByteSequenceLength(slice[i]) catch 1;
                 const end = @min(i + len, slice.len);
                 const cp = std.unicode.utf8Decode(slice[i..end]) catch '?';
                 const in_sel = if (sel) |sr| (byte_pos >= sr.start and byte_pos < sr.end) else false;
-                const style = if (in_sel) sel_style else normal_style;
+                const in_match = !in_sel and isInQueryMatch(line, line_byte, highlight_query);
+                const style = if (in_sel) sel_style else if (in_match) match_style else normal_style;
 
                 if (cp == '\t') {
                     var spaces: u16 = 0;
@@ -1101,22 +1343,61 @@ pub const Editor = struct {
         }
     }
 
-    fn renderSearchBar(self: *Editor) void {
+    fn renderBottomBar(self: *Editor) void {
         const y = self.screen.height - 1;
         const bar_style = Style{ .reverse = true };
+        const label_style = Style{ .reverse = true, .bold = true };
         self.screen.fillRect(0, y, self.screen.width, 1, ' ', bar_style);
-        const prefix = " Find: ";
-        const px = self.screen.drawText(0, y, self.screen.width, prefix, Style{ .reverse = true, .bold = true });
-        if (self.screen.width > px) {
-            _ = self.screen.drawText(px, y, self.screen.width - px, self.search_buf.data.items, bar_style);
+
+        switch (self.focus) {
+            .search => {
+                const px = self.screen.drawText(0, y, self.screen.width, " Find: ", label_style);
+                if (self.screen.width > px) {
+                    _ = self.screen.drawText(px, y, self.screen.width - px, self.search_buf.data.items, bar_style);
+                }
+            },
+            .replace_find, .replace_with => {
+                var x: u16 = 0;
+                x += self.screen.drawText(x, y, self.screen.width -| x, " Find: ", label_style);
+                const half_w: u16 = @max((self.screen.width / 2) -| 10, 8);
+                x += self.screen.drawText(x, y, @min(half_w, self.screen.width -| x), self.search_buf.data.items, bar_style);
+                x += self.screen.drawText(x, y, self.screen.width -| x, "  Replace: ", label_style);
+                _ = self.screen.drawText(x, y, self.screen.width -| x, self.replace_buf.data.items, bar_style);
+            },
+            .goto_line => {
+                const px = self.screen.drawText(0, y, self.screen.width, " Line[:Col]: ", label_style);
+                if (self.screen.width > px) {
+                    _ = self.screen.drawText(px, y, self.screen.width - px, self.goto_buf.data.items, bar_style);
+                }
+            },
+            .pipe_cmd => {
+                const px = self.screen.drawText(0, y, self.screen.width, " Pipe | ", label_style);
+                if (self.screen.width > px) {
+                    _ = self.screen.drawText(px, y, self.screen.width - px, self.pipe_buf.data.items, bar_style);
+                }
+            },
+            else => {},
         }
     }
 
     fn updateCursor(self: *Editor) void {
-        if (self.focus == .search) {
-            const col = self.search_buf.offsetToPos(self.search_buf.cursor).col;
-            const cx: u16 = @intCast(@min(7 + col, self.screen.width - 1));
-            self.screen.setCursor(cx, self.screen.height - 1, true);
+        if (self.hasBottomBar()) {
+            const y = self.screen.height - 1;
+            const cx: u16 = switch (self.focus) {
+                .search => @intCast(@min(7 + self.search_buf.offsetToPos(self.search_buf.cursor).col, self.screen.width - 1)),
+                .replace_find => @intCast(@min(7 + self.search_buf.offsetToPos(self.search_buf.cursor).col, self.screen.width - 1)),
+                .replace_with => blk: {
+                    const half_w: usize = @max((self.screen.width / 2) -| 10, 8);
+                    const find_shown = @min(buffer_mod.utf8Count(self.search_buf.data.items), half_w);
+                    const base = 7 + find_shown + 11;
+                    const col = self.replace_buf.offsetToPos(self.replace_buf.cursor).col;
+                    break :blk @intCast(@min(base + col, self.screen.width - 1));
+                },
+                .goto_line => @intCast(@min(13 + self.goto_buf.offsetToPos(self.goto_buf.cursor).col, self.screen.width - 1)),
+                .pipe_cmd => @intCast(@min(8 + self.pipe_buf.offsetToPos(self.pipe_buf.cursor).col, self.screen.width - 1)),
+                else => 0,
+            };
+            self.screen.setCursor(cx, y, true);
             return;
         }
 
@@ -1146,6 +1427,17 @@ pub const Editor = struct {
         self.screen.setCursor(cx, cy, true);
     }
 };
+
+fn isInQueryMatch(line: []const u8, byte_idx: usize, query: []const u8) bool {
+    if (query.len == 0 or line.len < query.len) return false;
+    var pos: usize = 0;
+    while (std.mem.indexOfPos(u8, line, pos, query)) |idx| {
+        if (byte_idx >= idx and byte_idx < idx + query.len) return true;
+        if (idx > byte_idx) return false;
+        pos = idx + 1;
+    }
+    return false;
+}
 
 fn paneButtonsTotalWidth() u16 {
     var total: u16 = 0;

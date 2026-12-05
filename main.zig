@@ -1,4 +1,5 @@
 const std = @import("std");
+const posix = std.posix;
 const editor_mod = @import("editor.zig");
 
 const version_str = "plain 0.1.0\n";
@@ -7,23 +8,30 @@ const help_str =
     \\
     \\Usage:
     \\  plain [file_or_dir ...]
+    \\  cmd | plain
     \\
     \\Shortcuts:
-    \\  Ctrl+S        Save active pane
-    \\  Ctrl+C/X/V    Copy / Cut / Paste (system clipboard + OSC 52)
-    \\  Ctrl+Z/Y      Undo / Redo
-    \\  Ctrl+F        Find in active pane
-    \\  Ctrl+A        Select all
-    \\  Ctrl+N        New pane in current column
-    \\  Ctrl+W        Close active pane (press twice if unsaved)
-    \\  Ctrl+L        Toggle line numbers
-    \\  Ctrl+Q        Exit (press twice if unsaved)
-    \\  Ctrl+Click    Open file/dir under cursor (supports path:line:col)
-    \\  Alt+O / Ctrl+O Open file/dir under cursor
-    \\  Alt+Enter     Run selected command or tag command into +Output
-    \\  Middle Click  Run selected command or word into +Output
-    \\  Alt+Arrows    Move focus between panes and columns
-    \\  Alt+T         Toggle focus between pane tag and body
+    \\  Ctrl+S          Save active pane
+    \\  Ctrl+C/X/V      Copy / Cut / Paste (system clipboard + OSC 52)
+    \\  Ctrl+Z/Y        Undo / Redo (grouped by word/action)
+    \\  Ctrl+F          Find in active pane (highlights all matches)
+    \\  Ctrl+H          Find & Replace (Tab: switch, Enter: next, Ctrl+A: all)
+    \\  Ctrl+G          Go to line[:col]
+    \\  Ctrl+P          Pipe selection (or whole buffer) through shell command
+    \\  Ctrl+D          Duplicate line or selection
+    \\  Ctrl+K          Delete current line(s)
+    \\  Tab / Shift+Tab Indent / outdent line or selected block
+    \\  Ctrl+A          Select all
+    \\  Ctrl+N          New pane in current column
+    \\  Ctrl+W          Close active pane (press twice if unsaved)
+    \\  Ctrl+L          Toggle line numbers
+    \\  Ctrl+Q          Exit (press twice if unsaved)
+    \\  Ctrl+Click      Open file/dir under cursor (supports path:line:col)
+    \\  Alt+O / Ctrl+O  Open file/dir under cursor
+    \\  Alt+Enter       Run command into +Output (prefix with '|' to pipe)
+    \\  Middle Click    Run selected command or word (prefix with '|' to pipe)
+    \\  Alt+Arrows      Move focus between panes and columns
+    \\  Alt+T           Toggle focus between pane tag and body
     \\
 ;
 
@@ -48,10 +56,29 @@ pub fn main(init: std.process.Init) !void {
         try files.append(allocator, arg);
     }
 
-    var ed = try editor_mod.Editor.init(allocator, init.io, files.items);
+    var stdin_owned: ?[]u8 = null;
+    defer if (stdin_owned) |buf| allocator.free(buf);
+    if (std.c.isatty(posix.STDIN_FILENO) == 0) {
+        stdin_owned = try readAllStdin(allocator, 32 * 1024 * 1024);
+    }
+
+    var ed = try editor_mod.Editor.init(allocator, init.io, files.items, stdin_owned);
     defer ed.deinit();
 
     try ed.run();
+}
+
+fn readAllStdin(allocator: std.mem.Allocator, max_bytes: usize) ![]u8 {
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    var buf: [4096]u8 = undefined;
+    while (out.items.len < max_bytes) {
+        const n = std.c.read(posix.STDIN_FILENO, &buf, buf.len);
+        if (n <= 0) break;
+        const take = @min(@as(usize, @intCast(n)), max_bytes - out.items.len);
+        try out.appendSlice(allocator, buf[0..take]);
+    }
+    return out.toOwnedSlice(allocator);
 }
 
 fn writeFileAll(io: std.Io, file: std.Io.File, data: []const u8) !void {
