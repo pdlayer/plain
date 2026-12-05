@@ -1,0 +1,1183 @@
+const std = @import("std");
+const term = @import("term.zig");
+const screen_mod = @import("screen.zig");
+const buffer_mod = @import("buffer.zig");
+const clipboard_mod = @import("clipboard.zig");
+const exec = @import("exec.zig");
+const layout_mod = @import("layout.zig");
+
+const Screen = screen_mod.Screen;
+const Style = screen_mod.Style;
+const Buffer = buffer_mod.Buffer;
+const Clipboard = clipboard_mod.Clipboard;
+const Layout = layout_mod.Layout;
+const Pane = layout_mod.Pane;
+const PaneButton = layout_mod.PaneButton;
+const GlobalButton = layout_mod.GlobalButton;
+
+const FocusTarget = enum {
+    body,
+    tag,
+    search,
+};
+
+const DragMode = union(enum) {
+    none,
+    select_body: struct { col: usize, pane: usize },
+    select_tag: struct { col: usize, pane: usize },
+    resize_col: usize,
+};
+
+const GlobalBtnSpec = struct {
+    kind: GlobalButton,
+    label: []const u8,
+};
+
+const global_buttons = [_]GlobalBtnSpec{
+    .{ .kind = .new_pane, .label = " New " },
+    .{ .kind = .new_col, .label = " NewCol " },
+    .{ .kind = .lines, .label = " Lines " },
+    .{ .kind = .save_all, .label = " SaveAll " },
+    .{ .kind = .exit, .label = " Exit " },
+};
+
+const PaneBtnSpec = struct {
+    kind: PaneButton,
+    label: []const u8,
+};
+
+const pane_buttons = [_]PaneBtnSpec{
+    .{ .kind = .new, .label = "New" },
+    .{ .kind = .save, .label = "Save" },
+    .{ .kind = .copy, .label = "Copy" },
+    .{ .kind = .cut, .label = "Cut" },
+    .{ .kind = .paste, .label = "Paste" },
+    .{ .kind = .close, .label = "X" },
+};
+
+pub const Editor = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    terminal: term.Terminal,
+    screen: Screen,
+    layout: Layout,
+    clipboard: Clipboard,
+    search_buf: Buffer,
+    focus: FocusTarget = .body,
+    show_lines: bool = false,
+    running: bool = true,
+    warn_exit: bool = false,
+    pending_save: bool = false,
+    drag: DragMode = .none,
+    status_msg: [256]u8 = undefined,
+    status_len: usize = 0,
+
+    pub fn init(allocator: std.mem.Allocator, io: std.Io, files: []const []const u8) !Editor {
+        var terminal = try term.Terminal.init(allocator);
+        errdefer terminal.deinit();
+
+        var screen = try Screen.init(allocator, terminal.size.cols, terminal.size.rows);
+        errdefer screen.deinit();
+
+        var layout = Layout.init(allocator);
+        errdefer layout.deinit();
+
+        var search_buf = try Buffer.init(allocator);
+        errdefer search_buf.deinit();
+
+        var ed = Editor{
+            .allocator = allocator,
+            .io = io,
+            .terminal = terminal,
+            .screen = screen,
+            .layout = layout,
+            .clipboard = Clipboard.init(allocator),
+            .search_buf = search_buf,
+        };
+
+        if (files.len == 0) {
+            _ = try ed.layout.addColumn("");
+            ed.setStatus("Ctrl+S Save | Ctrl+F Find | Ctrl+Q Exit | Ctrl+Click Open | Alt+Enter Run");
+        } else {
+            for (files, 0..) |path, i| {
+                const pane = if (i == 0)
+                    try ed.layout.addColumn(path)
+                else if (i == 1 and files.len <= 2)
+                    try ed.layout.addColumn(path)
+                else
+                    try ed.layout.addPaneToColumn(ed.layout.columns.items.len - 1, path);
+                pane.body.loadFromPath(io, path) catch |err| {
+                    ed.setStatusFmt("Open failed ({s}): {s}", .{ path, @errorName(err) });
+                };
+            }
+            ed.layout.active_col = 0;
+            ed.layout.active_pane = 0;
+        }
+
+        return ed;
+    }
+
+    pub fn deinit(self: *Editor) void {
+        self.search_buf.deinit();
+        self.clipboard.deinit();
+        self.layout.deinit();
+        self.screen.deinit();
+        self.terminal.deinit();
+    }
+
+    pub fn setStatus(self: *Editor, msg: []const u8) void {
+        const n = @min(msg.len, self.status_msg.len);
+        @memcpy(self.status_msg[0..n], msg[0..n]);
+        self.status_len = n;
+    }
+
+    pub fn setStatusFmt(self: *Editor, comptime fmt: []const u8, args: anytype) void {
+        const res = std.fmt.bufPrint(&self.status_msg, fmt, args) catch {
+            self.status_len = self.status_msg.len;
+            return;
+        };
+        self.status_len = res.len;
+    }
+
+    pub fn run(self: *Editor) !void {
+        while (self.running) {
+            try self.render();
+            const ev = try self.terminal.pollEvent(250);
+            try self.handleEvent(ev);
+        }
+    }
+
+    fn handleEvent(self: *Editor, ev: term.Event) !void {
+        switch (ev) {
+            .none => {},
+            .resize => |sz| {
+                try self.screen.resize(sz.cols, sz.rows);
+            },
+            .paste => |text| {
+                self.warn_exit = false;
+                const buf = self.focusedBuffer() orelse return;
+                try buf.insertText(text);
+                if (self.layout.activePane()) |p| {
+                    p.warn_unsaved = false;
+                    p.ensureCursorVisible(self.show_lines);
+                }
+            },
+            .key => |ke| try self.handleKey(ke),
+            .mouse => |me| try self.handleMouse(me),
+        }
+    }
+
+    fn focusedBuffer(self: *Editor) ?*Buffer {
+        if (self.focus == .search) return &self.search_buf;
+        const pane = self.layout.activePane() orelse return null;
+        return if (self.focus == .tag) &pane.tag else &pane.body;
+    }
+
+    fn handleKey(self: *Editor, ke: term.KeyEvent) !void {
+        // Search bar mode
+        if (self.focus == .search) {
+            switch (ke.key) {
+                .escape => {
+                    self.focus = .body;
+                    self.setStatus("");
+                    return;
+                },
+                .enter => {
+                    if (self.layout.activePane()) |p| {
+                        if (p.body.findNext(self.search_buf.data.items)) {
+                            p.ensureCursorVisible(self.show_lines);
+                            self.setStatus("Match found");
+                        } else {
+                            self.setStatus("No match");
+                        }
+                    }
+                    return;
+                },
+                .up => {
+                    if (self.layout.activePane()) |p| {
+                        if (p.body.findPrev(self.search_buf.data.items)) {
+                            p.ensureCursorVisible(self.show_lines);
+                            self.setStatus("Previous match");
+                        } else {
+                            self.setStatus("No match");
+                        }
+                    }
+                    return;
+                },
+                .down => {
+                    if (self.layout.activePane()) |p| {
+                        if (p.body.findNext(self.search_buf.data.items)) {
+                            p.ensureCursorVisible(self.show_lines);
+                            self.setStatus("Next match");
+                        } else {
+                            self.setStatus("No match");
+                        }
+                    }
+                    return;
+                },
+                .backspace => {
+                    try self.search_buf.backspace();
+                    return;
+                },
+                .delete => {
+                    try self.search_buf.deleteForward();
+                    return;
+                },
+                .left => {
+                    self.search_buf.moveLeft(ke.mods.shift);
+                    return;
+                },
+                .right => {
+                    self.search_buf.moveRight(ke.mods.shift);
+                    return;
+                },
+                .char => |cp| {
+                    if (ke.mods.ctrl and cp == 'f') {
+                        self.focus = .body;
+                        return;
+                    }
+                    if (!ke.mods.ctrl and !ke.mods.alt) {
+                        try self.search_buf.insertCodepoint(cp);
+                    }
+                    return;
+                },
+                else => return,
+            }
+        }
+
+        // Global / editor shortcuts
+        if (ke.mods.ctrl and !ke.mods.alt) {
+            switch (ke.key) {
+                .char => |cp| switch (cp) {
+                    'q' => {
+                        self.requestExit();
+                        return;
+                    },
+                    's' => {
+                        self.warn_exit = false;
+                        try self.actionSaveActive();
+                        return;
+                    },
+                    'c' => {
+                        self.warn_exit = false;
+                        try self.actionCopy();
+                        return;
+                    },
+                    'x' => {
+                        self.warn_exit = false;
+                        try self.actionCut();
+                        return;
+                    },
+                    'v' => {
+                        self.warn_exit = false;
+                        try self.actionPaste();
+                        return;
+                    },
+                    'z' => {
+                        self.warn_exit = false;
+                        if (self.focusedBuffer()) |b| {
+                            if (try b.undo()) {
+                                self.setStatus("Undo");
+                            }
+                        }
+                        if (self.layout.activePane()) |p| p.ensureCursorVisible(self.show_lines);
+                        return;
+                    },
+                    'y' => {
+                        self.warn_exit = false;
+                        if (self.focusedBuffer()) |b| {
+                            if (try b.redo()) {
+                                self.setStatus("Redo");
+                            }
+                        }
+                        if (self.layout.activePane()) |p| p.ensureCursorVisible(self.show_lines);
+                        return;
+                    },
+                    'a' => {
+                        if (self.focusedBuffer()) |b| b.selectAll();
+                        return;
+                    },
+                    'f' => {
+                        self.warn_exit = false;
+                        self.focus = .search;
+                        self.search_buf.selectAll();
+                        self.setStatus("Find (Enter: next, Up: prev, Esc: close)");
+                        return;
+                    },
+                    'n' => {
+                        self.warn_exit = false;
+                        _ = try self.layout.addPaneToColumn(self.layout.active_col, "");
+                        self.focus = .body;
+                        self.setStatus("New pane");
+                        return;
+                    },
+                    'w' => {
+                        self.warn_exit = false;
+                        self.actionCloseActive();
+                        return;
+                    },
+                    'l' => {
+                        self.show_lines = !self.show_lines;
+                        self.setStatus(if (self.show_lines) "Line numbers: on" else "Line numbers: off");
+                        return;
+                    },
+                    'r' => {
+                        self.warn_exit = false;
+                        try self.actionRunCommand();
+                        return;
+                    },
+                    'o' => {
+                        self.warn_exit = false;
+                        try self.actionOpenUnderCursor();
+                        return;
+                    },
+                    else => {},
+                },
+                .left => {
+                    if (self.focusedBuffer()) |b| b.moveWordLeft(ke.mods.shift);
+                    if (self.layout.activePane()) |p| p.ensureCursorVisible(self.show_lines);
+                    return;
+                },
+                .right => {
+                    if (self.focusedBuffer()) |b| b.moveWordRight(ke.mods.shift);
+                    if (self.layout.activePane()) |p| p.ensureCursorVisible(self.show_lines);
+                    return;
+                },
+                else => {},
+            }
+        }
+
+        // Alt shortcuts: focus navigation, command execution, open target
+        if (ke.mods.alt and !ke.mods.ctrl) {
+            switch (ke.key) {
+                .enter => {
+                    self.warn_exit = false;
+                    try self.actionRunCommand();
+                    return;
+                },
+                .left => {
+                    if (self.layout.active_col > 0) {
+                        self.layout.active_col -= 1;
+                        self.layout.active_pane = @min(self.layout.active_pane, self.layout.columns.items[self.layout.active_col].panes.items.len - 1);
+                        self.focus = .body;
+                    }
+                    return;
+                },
+                .right => {
+                    if (self.layout.active_col + 1 < self.layout.columns.items.len) {
+                        self.layout.active_col += 1;
+                        self.layout.active_pane = @min(self.layout.active_pane, self.layout.columns.items[self.layout.active_col].panes.items.len - 1);
+                        self.focus = .body;
+                    }
+                    return;
+                },
+                .up => {
+                    if (self.layout.active_pane > 0) {
+                        self.layout.active_pane -= 1;
+                        self.focus = .body;
+                    }
+                    return;
+                },
+                .down => {
+                    const col = &self.layout.columns.items[self.layout.active_col];
+                    if (self.layout.active_pane + 1 < col.panes.items.len) {
+                        self.layout.active_pane += 1;
+                        self.focus = .body;
+                    }
+                    return;
+                },
+                .char => |cp| switch (cp) {
+                    'o' => {
+                        try self.actionOpenUnderCursor();
+                        return;
+                    },
+                    't' => {
+                        self.focus = if (self.focus == .tag) .body else .tag;
+                        return;
+                    },
+                    else => {},
+                },
+                else => {},
+            }
+        }
+
+        self.warn_exit = false;
+        const pane = self.layout.activePane() orelse return;
+        const buf = if (self.focus == .tag) &pane.tag else &pane.body;
+
+        switch (ke.key) {
+            .escape => {
+                buf.clearSelection();
+                if (self.focus == .tag) {
+                    self.pending_save = false;
+                    self.focus = .body;
+                }
+            },
+            .enter => {
+                if (self.focus == .tag) {
+                    if (self.pending_save) {
+                        self.pending_save = false;
+                        try self.actionSaveActive();
+                        if (pane.filePath().len > 0) {
+                            self.focus = .body;
+                        }
+                    } else {
+                        const cmd = pane.tagCommand();
+                        if (cmd.len > 0) {
+                            try self.runCommandIntoOutput(cmd);
+                        } else {
+                            const path = pane.filePath();
+                            if (path.len > 0) {
+                                if (pane.body.isDirty()) {
+                                    self.focus = .body;
+                                    self.setStatusFmt("Path set to {s} (Ctrl+S to save)", .{path});
+                                } else {
+                                    pane.body.loadFromPath(self.io, path) catch |err| {
+                                        self.setStatusFmt("Load failed: {s}", .{@errorName(err)});
+                                    };
+                                    self.focus = .body;
+                                    self.setStatusFmt("Loaded {s}", .{path});
+                                }
+                            } else {
+                                self.focus = .body;
+                            }
+                        }
+                    }
+                } else {
+                    try buf.insertNewlineAutoIndent();
+                    pane.warn_unsaved = false;
+                }
+            },
+            .tab => {
+                if (self.focus == .body) {
+                    try buf.insertTab();
+                    pane.warn_unsaved = false;
+                } else {
+                    self.focus = .body;
+                }
+            },
+            .backspace => {
+                try buf.backspace();
+                if (self.focus == .body) pane.warn_unsaved = false;
+            },
+            .delete => {
+                try buf.deleteForward();
+                if (self.focus == .body) pane.warn_unsaved = false;
+            },
+            .left => buf.moveLeft(ke.mods.shift),
+            .right => buf.moveRight(ke.mods.shift),
+            .up => if (self.focus == .body) buf.moveUp(ke.mods.shift),
+            .down => if (self.focus == .body) buf.moveDown(ke.mods.shift),
+            .home => buf.moveHome(ke.mods.shift),
+            .end => buf.moveEnd(ke.mods.shift),
+            .page_up => {
+                if (self.focus == .body) {
+                    const step: isize = @max(@as(isize, pane.body_rect.h) - 2, 1);
+                    buf.movePage(-step, ke.mods.shift);
+                }
+            },
+            .page_down => {
+                if (self.focus == .body) {
+                    const step: isize = @max(@as(isize, pane.body_rect.h) - 2, 1);
+                    buf.movePage(step, ke.mods.shift);
+                }
+            },
+            .char => |cp| {
+                if (!ke.mods.ctrl and !ke.mods.alt) {
+                    try buf.insertCodepoint(cp);
+                    if (self.focus == .body) pane.warn_unsaved = false;
+                }
+            },
+            .f => {},
+        }
+
+        if (self.focus == .body) {
+            pane.ensureCursorVisible(self.show_lines);
+        }
+    }
+
+    fn handleMouse(self: *Editor, me: term.MouseEvent) !void {
+        self.layout.compute(self.screen.width, self.screen.height, self.focus == .search);
+
+        switch (me.kind) {
+            .scroll_up, .scroll_down => {
+                if (self.findPaneAt(me.x, me.y)) |hit| {
+                    const pane = self.layout.columns.items[hit.col].panes.items[hit.pane];
+                    if (me.kind == .scroll_up) {
+                        pane.scroll_y -|= 3;
+                    } else {
+                        const max_scroll = if (pane.body.lineCount() > 1) pane.body.lineCount() - 1 else 0;
+                        pane.scroll_y = @min(pane.scroll_y + 3, max_scroll);
+                    }
+                }
+            },
+            .release => {
+                self.drag = .none;
+            },
+            .drag => {
+                switch (self.drag) {
+                    .none => {},
+                    .resize_col => |sep_idx| {
+                        self.layout.resizeColumnSeparator(sep_idx, me.x);
+                    },
+                    .select_body => |target| {
+                        if (target.col < self.layout.columns.items.len and
+                            target.pane < self.layout.columns.items[target.col].panes.items.len)
+                        {
+                            const pane = self.layout.columns.items[target.col].panes.items[target.pane];
+                            self.placeBodyCursorFromMouse(pane, me.x, me.y, true);
+                        }
+                    },
+                    .select_tag => |target| {
+                        if (target.col < self.layout.columns.items.len and
+                            target.pane < self.layout.columns.items[target.col].panes.items.len)
+                        {
+                            const pane = self.layout.columns.items[target.col].panes.items[target.pane];
+                            self.placeTagCursorFromMouse(pane, me.x, true);
+                        }
+                    },
+                }
+            },
+            .press => {
+                // Global bar on row 0
+                if (me.y == 0 and me.button == .left) {
+                    try self.handleGlobalBarClick(me.x);
+                    return;
+                }
+
+                // Column separator drag
+                if (me.button == .left) {
+                    if (self.layout.columnSeparatorAt(me.x, me.y)) |sep_idx| {
+                        self.drag = .{ .resize_col = sep_idx };
+                        return;
+                    }
+                }
+
+                const hit = self.findPaneAt(me.x, me.y) orelse return;
+                self.layout.active_col = hit.col;
+                self.layout.active_pane = hit.pane;
+                const pane = self.layout.columns.items[hit.col].panes.items[hit.pane];
+
+                // Tag bar click
+                if (me.y == pane.tag_rect.y) {
+                    if (me.button == .left) {
+                        if (hitPaneButton(pane, me.x)) |btn| {
+                            try self.handlePaneButton(hit.col, hit.pane, btn);
+                            return;
+                        }
+                        self.focus = .tag;
+                        self.placeTagCursorFromMouse(pane, me.x, me.mods.shift);
+                        self.drag = .{ .select_tag = .{ .col = hit.col, .pane = hit.pane } };
+                    } else if (me.button == .middle) {
+                        self.focus = .tag;
+                        self.placeTagCursorFromMouse(pane, me.x, false);
+                        try self.actionRunCommand();
+                    }
+                    return;
+                }
+
+                // Body click
+                self.focus = .body;
+                if (me.button == .left) {
+                    if (me.mods.ctrl) {
+                        self.placeBodyCursorFromMouse(pane, me.x, me.y, false);
+                        try self.actionOpenUnderCursor();
+                    } else {
+                        self.placeBodyCursorFromMouse(pane, me.x, me.y, me.mods.shift);
+                        self.drag = .{ .select_body = .{ .col = hit.col, .pane = hit.pane } };
+                    }
+                } else if (me.button == .middle) {
+                    if (pane.body.selectionRange() == null) {
+                        self.placeBodyCursorFromMouse(pane, me.x, me.y, false);
+                    }
+                    try self.actionRunCommand();
+                }
+            },
+        }
+    }
+
+    fn placeBodyCursorFromMouse(self: *Editor, pane: *Pane, mx: u16, my: u16, extend: bool) void {
+        const gutter: u16 = if (self.show_lines) pane.gutterWidth() else 0;
+        const rel_y: usize = if (my >= pane.body_rect.y) my - pane.body_rect.y else 0;
+        const text_start_x = pane.body_rect.x + gutter;
+        const rel_x: usize = if (mx >= text_start_x) mx - text_start_x else 0;
+        pane.body.setCursorLineCol(pane.scroll_y + rel_y, pane.scroll_x + rel_x, extend);
+    }
+
+    fn placeTagCursorFromMouse(self: *Editor, pane: *Pane, mx: u16, extend: bool) void {
+        _ = self;
+        const start_x = pane.tag_rect.x + 2;
+        const rel_x: usize = if (mx >= start_x) mx - start_x else 0;
+        pane.tag.setCursorLineCol(0, pane.tag_scroll_x + rel_x, extend);
+    }
+
+    fn findPaneAt(self: *const Editor, x: u16, y: u16) ?struct { col: usize, pane: usize } {
+        for (self.layout.columns.items, 0..) |col, ci| {
+            for (col.panes.items, 0..) |pane, pi| {
+                if (pane.rect.contains(x, y)) return .{ .col = ci, .pane = pi };
+            }
+        }
+        return null;
+    }
+
+    fn handleGlobalBarClick(self: *Editor, x: u16) !void {
+        var cur_x: u16 = 0;
+        for (global_buttons) |btn| {
+            const w: u16 = @intCast(btn.label.len);
+            if (x >= cur_x and x < cur_x + w) {
+                switch (btn.kind) {
+                    .new_pane => {
+                        self.warn_exit = false;
+                        _ = try self.layout.addPaneToColumn(self.layout.active_col, "");
+                        self.focus = .body;
+                        self.setStatus("New pane");
+                    },
+                    .new_col => {
+                        self.warn_exit = false;
+                        _ = try self.layout.addColumn("");
+                        self.focus = .body;
+                        self.setStatus("New column");
+                    },
+                    .lines => {
+                        self.show_lines = !self.show_lines;
+                        self.setStatus(if (self.show_lines) "Line numbers: on" else "Line numbers: off");
+                    },
+                    .save_all => {
+                        self.warn_exit = false;
+                        try self.actionSaveAll();
+                    },
+                    .exit => {
+                        self.requestExit();
+                    },
+                }
+                return;
+            }
+            cur_x += w + 1;
+        }
+    }
+
+    fn handlePaneButton(self: *Editor, col_idx: usize, pane_idx: usize, btn: PaneButton) !void {
+        self.layout.active_col = col_idx;
+        self.layout.active_pane = pane_idx;
+        self.warn_exit = false;
+        switch (btn) {
+            .new => {
+                _ = try self.layout.addPaneToColumn(col_idx, "");
+                self.focus = .body;
+                self.setStatus("New pane");
+            },
+            .save => try self.actionSaveActive(),
+            .copy => try self.actionCopy(),
+            .cut => try self.actionCut(),
+            .paste => try self.actionPaste(),
+            .close => self.actionCloseActive(),
+        }
+    }
+
+    fn requestExit(self: *Editor) void {
+        if (self.layout.hasDirtyPanes() and !self.warn_exit) {
+            self.warn_exit = true;
+            self.setStatus("Unsaved changes — press Exit / Ctrl+Q again to quit");
+            return;
+        }
+        self.running = false;
+    }
+
+    fn actionCloseActive(self: *Editor) void {
+        const pane = self.layout.activePane() orelse return;
+        if (pane.body.isDirty() and !pane.warn_unsaved) {
+            pane.warn_unsaved = true;
+            self.setStatus("Unsaved changes — press X / Ctrl+W again to close");
+            return;
+        }
+        _ = self.layout.closePane(self.layout.active_col, self.layout.active_pane);
+        if (self.layout.columns.items.len == 0) {
+            self.running = false;
+        } else {
+            self.focus = .body;
+            self.setStatus("Closed pane");
+        }
+    }
+
+    fn actionSaveActive(self: *Editor) !void {
+        const pane = self.layout.activePane() orelse return;
+        const path = pane.filePath();
+        if (path.len == 0) {
+            self.pending_save = true;
+            self.focus = .tag;
+            self.setStatus("Save as: type file path in tag and press Enter");
+            return;
+        }
+        pane.body.saveToPath(self.io, path) catch |err| {
+            self.setStatusFmt("Save failed ({s}): {s}", .{ path, @errorName(err) });
+            return;
+        };
+        self.pending_save = false;
+        pane.warn_unsaved = false;
+        self.setStatusFmt("Saved {s}", .{path});
+    }
+
+    fn actionSaveAll(self: *Editor) !void {
+        var saved: usize = 0;
+        var skipped: usize = 0;
+        for (self.layout.columns.items) |col| {
+            for (col.panes.items) |pane| {
+                if (!pane.body.isDirty()) continue;
+                const path = pane.filePath();
+                if (path.len == 0) {
+                    skipped += 1;
+                    continue;
+                }
+                pane.body.saveToPath(self.io, path) catch {
+                    skipped += 1;
+                    continue;
+                };
+                pane.warn_unsaved = false;
+                saved += 1;
+            }
+        }
+        if (skipped > 0) {
+            self.setStatusFmt("Saved {d}, skipped {d} (unnamed/error)", .{ saved, skipped });
+        } else {
+            self.setStatusFmt("Saved {d} file(s)", .{saved});
+        }
+    }
+
+    fn actionCopy(self: *Editor) !void {
+        const buf = self.focusedBuffer() orelse return;
+        const text = if (buf.selectionRange() != null)
+            buf.selectedText()
+        else blk: {
+            const pos = buf.offsetToPos(buf.cursor);
+            break :blk buf.lineSlice(pos.line);
+        };
+        if (text.len == 0) return;
+        try self.clipboard.copy(text);
+        self.setStatusFmt("Copied {d} byte(s)", .{text.len});
+    }
+
+    fn actionCut(self: *Editor) !void {
+        const buf = self.focusedBuffer() orelse return;
+        if (buf.selectionRange() != null) {
+            const text = buf.selectedText();
+            try self.clipboard.copy(text);
+            const n = text.len;
+            _ = try buf.deleteSelection();
+            self.setStatusFmt("Cut {d} byte(s)", .{n});
+        } else {
+            const pos = buf.offsetToPos(buf.cursor);
+            const r = buf.lineRange(pos.line);
+            const end = if (r.end < buf.data.items.len and buf.data.items[r.end] == '\n') r.end + 1 else r.end;
+            if (end > r.start) {
+                try self.clipboard.copy(buf.data.items[r.start..end]);
+                buf.anchor = r.start;
+                buf.cursor = end;
+                _ = try buf.deleteSelection();
+                self.setStatus("Cut line");
+            }
+        }
+        if (self.layout.activePane()) |p| {
+            p.warn_unsaved = false;
+            p.ensureCursorVisible(self.show_lines);
+        }
+    }
+
+    fn actionPaste(self: *Editor) !void {
+        const buf = self.focusedBuffer() orelse return;
+        const text = try self.clipboard.paste(self.allocator);
+        defer self.allocator.free(text);
+        if (text.len == 0) {
+            self.setStatus("Clipboard empty");
+            return;
+        }
+        try buf.insertText(text);
+        if (self.layout.activePane()) |p| {
+            p.warn_unsaved = false;
+            p.ensureCursorVisible(self.show_lines);
+        }
+        self.setStatusFmt("Pasted {d} byte(s)", .{text.len});
+    }
+
+    fn actionRunCommand(self: *Editor) !void {
+        const pane = self.layout.activePane() orelse return;
+        var cmd: []const u8 = "";
+        if (self.focus == .tag) {
+            if (pane.tag.selectionRange() != null) {
+                cmd = pane.tag.selectedText();
+            } else {
+                cmd = pane.tagCommand();
+            }
+        } else {
+            if (pane.body.selectionRange() != null) {
+                cmd = pane.body.selectedText();
+            } else {
+                cmd = std.mem.trim(u8, pane.body.tokenAtCursor(), " \t\r\n");
+            }
+        }
+
+        if (cmd.len == 0) {
+            self.setStatus("Select a command or type one in the tag");
+            return;
+        }
+        try self.runCommandIntoOutput(cmd);
+    }
+
+    fn runCommandIntoOutput(self: *Editor, cmd: []const u8) !void {
+        self.setStatusFmt("Running: {s}", .{cmd});
+        const output = exec.runShellCommand(self.allocator, cmd, 2 * 1024 * 1024) catch |err| {
+            self.setStatusFmt("Exec failed: {s}", .{@errorName(err)});
+            return;
+        };
+        defer self.allocator.free(output);
+
+        const out_tag = "+Output";
+        const out_pane = if (self.layout.findPaneByPath(out_tag)) |found| blk: {
+            self.layout.active_col = found.col;
+            self.layout.active_pane = found.pane;
+            break :blk self.layout.columns.items[found.col].panes.items[found.pane];
+        } else blk: {
+            const target_col = if (self.layout.columns.items.len > 1)
+                (self.layout.active_col + 1) % self.layout.columns.items.len
+            else
+                0;
+            break :blk try self.layout.addPaneToColumn(target_col, out_tag);
+        };
+
+        try out_pane.body.setTextRaw(output);
+        out_pane.scroll_y = 0;
+        out_pane.scroll_x = 0;
+        self.focus = .body;
+        self.setStatusFmt("Done: {s} ({d} bytes)", .{ cmd, output.len });
+    }
+
+    fn actionOpenUnderCursor(self: *Editor) !void {
+        const pane = self.layout.activePane() orelse return;
+        const raw = if (self.focus == .tag) pane.tag.tokenAtCursor() else pane.body.tokenAtCursor();
+        const target = exec.parseFileTarget(raw);
+        if (target.path.len == 0) {
+            self.setStatus("No file path under cursor");
+            return;
+        }
+
+        // Resolve relative to current directory buffer if active pane is a directory
+        var resolved_owned: ?[]u8 = null;
+        defer if (resolved_owned) |r| self.allocator.free(r);
+
+        const open_path: []const u8 = blk: {
+            if (pane.body.is_dir and !std.mem.startsWith(u8, target.path, "/")) {
+                const base = std.mem.trimEnd(u8, pane.filePath(), "/");
+                if (base.len > 0 and !std.mem.eql(u8, base, ".")) {
+                    resolved_owned = try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ base, target.path });
+                    break :blk resolved_owned.?;
+                }
+            }
+            break :blk target.path;
+        };
+
+        const dest_pane = if (self.layout.findPaneByPath(open_path)) |found| blk: {
+            self.layout.active_col = found.col;
+            self.layout.active_pane = found.pane;
+            break :blk self.layout.columns.items[found.col].panes.items[found.pane];
+        } else blk: {
+            const target_col = if (self.layout.columns.items.len > 1)
+                (self.layout.active_col + 1) % self.layout.columns.items.len
+            else
+                0;
+            const p = try self.layout.addPaneToColumn(target_col, open_path);
+            p.body.loadFromPath(self.io, open_path) catch |err| {
+                self.setStatusFmt("Open failed ({s}): {s}", .{ open_path, @errorName(err) });
+                return;
+            };
+            break :blk p;
+        };
+
+        if (target.line) |ln| {
+            dest_pane.body.setCursorLineCol(ln, target.col orelse 0, false);
+            dest_pane.ensureCursorVisible(self.show_lines);
+        }
+        self.focus = .body;
+        self.setStatusFmt("Opened {s}", .{open_path});
+    }
+
+    fn render(self: *Editor) !void {
+        const has_search = (self.focus == .search);
+        self.layout.compute(self.screen.width, self.screen.height, has_search);
+        self.screen.clear();
+
+        self.renderGlobalBar();
+        self.renderColumns();
+        if (has_search) {
+            self.renderSearchBar();
+        }
+        self.updateCursor();
+
+        try self.screen.flush();
+    }
+
+    fn renderGlobalBar(self: *Editor) void {
+        const bar_style = Style{ .reverse = true };
+        const btn_style = Style{ .reverse = true, .bold = true };
+        self.screen.fillRect(0, 0, self.screen.width, 1, ' ', bar_style);
+
+        var x: u16 = 0;
+        for (global_buttons) |btn| {
+            if (x >= self.screen.width) break;
+            const drawn = self.screen.drawText(x, 0, self.screen.width - x, btn.label, btn_style);
+            x += drawn;
+            if (x < self.screen.width) {
+                self.screen.putCell(x, 0, '│', bar_style);
+                x += 1;
+            }
+        }
+
+        // Right-aligned cursor pos + status message
+        var right_buf: [320]u8 = undefined;
+        const right_text = blk: {
+            if (self.status_len > 0) {
+                break :blk self.status_msg[0..self.status_len];
+            }
+            if (self.layout.activePane()) |p| {
+                const pos = p.body.offsetToPos(p.body.cursor);
+                break :blk std.fmt.bufPrint(&right_buf, "Ln {d}, Col {d}  plain", .{ pos.line + 1, pos.col + 1 }) catch "plain";
+            }
+            break :blk "plain";
+        };
+
+        const avail = if (self.screen.width > x + 2) self.screen.width - (x + 2) else 0;
+        if (avail > 0) {
+            const text_len: u16 = @intCast(@min(buffer_mod.utf8Count(right_text), avail));
+            const start_x = self.screen.width - 1 - text_len;
+            _ = self.screen.drawText(start_x, 0, avail, right_text, bar_style);
+        }
+    }
+
+    fn renderColumns(self: *Editor) void {
+        const sep_style = Style{ .dim = true };
+        for (self.layout.columns.items, 0..) |col, ci| {
+            // Vertical separator to the right of every column except the last
+            if (ci + 1 < self.layout.columns.items.len) {
+                const sep_x = col.rect.x + col.rect.w;
+                var y: u16 = col.rect.y;
+                while (y < col.rect.y + col.rect.h) : (y += 1) {
+                    self.screen.putCell(sep_x, y, '│', sep_style);
+                }
+            }
+
+            for (col.panes.items, 0..) |pane, pi| {
+                const is_active = (ci == self.layout.active_col and pi == self.layout.active_pane);
+                self.renderPaneTag(pane, is_active);
+                self.renderPaneBody(pane, is_active);
+            }
+        }
+    }
+
+    fn renderPaneTag(self: *Editor, pane: *Pane, is_active: bool) void {
+        const r = pane.tag_rect;
+        if (r.w == 0) return;
+
+        const tag_style = if (is_active)
+            Style{ .bold = true, .underline = true }
+        else
+            Style{ .dim = true, .underline = true };
+
+        const btn_style = if (is_active)
+            Style{ .underline = true }
+        else
+            Style{ .dim = true, .underline = true };
+
+        self.screen.fillRect(r.x, r.y, r.w, 1, ' ', tag_style);
+
+        // Compute total width of right-aligned buttons (+ 1 col right padding)
+        const btn_total = paneButtonsTotalWidth();
+        const right_reserved: u16 = btn_total + 1;
+        const text_start_offset: u16 = 2; // marker + space
+        const text_avail: u16 = if (r.w > right_reserved + text_start_offset + 1)
+            r.w - right_reserved - text_start_offset - 1
+        else
+            0;
+
+        // Active / dirty marker on columns 0..1 of tag
+        const active_ch: u21 = if (is_active) '▸' else ' ';
+        const dirty_ch: u21 = if (pane.body.isDirty()) '*' else ' ';
+        self.screen.putCell(r.x, r.y, active_ch, tag_style);
+        if (r.w > 1) self.screen.putCell(r.x + 1, r.y, dirty_ch, tag_style);
+
+        // Editable tag text
+        if (text_avail > 0) {
+            const tag_line = pane.tag.data.items;
+            const cur_col = pane.tag.offsetToPos(pane.tag.cursor).col;
+            if (cur_col < pane.tag_scroll_x) {
+                pane.tag_scroll_x = cur_col;
+            } else if (cur_col >= pane.tag_scroll_x + text_avail) {
+                pane.tag_scroll_x = cur_col - text_avail + 1;
+            }
+            const start_byte = buffer_mod.utf8ColToByte(tag_line, pane.tag_scroll_x);
+            const slice = tag_line[start_byte..];
+            const sel = pane.tag.selectionRange();
+            var col_idx: u16 = 0;
+            var i: usize = 0;
+            while (i < slice.len and col_idx < text_avail) {
+                const byte_pos = start_byte + i;
+                const len = std.unicode.utf8ByteSequenceLength(slice[i]) catch 1;
+                const end = @min(i + len, slice.len);
+                const cp = std.unicode.utf8Decode(slice[i..end]) catch '?';
+                const in_sel = if (sel) |sr| (byte_pos >= sr.start and byte_pos < sr.end) else false;
+                const cell_style = if (in_sel) Style{ .reverse = true } else tag_style;
+                self.screen.putCell(r.x + text_start_offset + col_idx, r.y, cp, cell_style);
+                col_idx += 1;
+                i = end;
+            }
+            pane.tag_text_end_x = r.x + text_start_offset + text_avail;
+        } else {
+            pane.tag_text_end_x = r.x + @min(text_start_offset, r.w);
+        }
+
+        // Right-aligned clickable buttons with 1-cell right margin
+        if (r.w >= right_reserved + 1) {
+            var bx: u16 = r.x + r.w - right_reserved;
+            for (pane_buttons, 0..) |btn, idx| {
+                const w = self.screen.drawText(bx, r.y, r.x + r.w - bx, btn.label, btn_style);
+                bx += w;
+                if (idx + 1 < pane_buttons.len and bx + 1 < r.x + r.w) {
+                    self.screen.putCell(bx, r.y, ' ', tag_style);
+                    bx += 1;
+                    self.screen.putCell(bx, r.y, ' ', tag_style);
+                    bx += 1;
+                }
+            }
+        }
+    }
+
+    fn renderPaneBody(self: *Editor, pane: *Pane, is_active: bool) void {
+        _ = is_active;
+        const r = pane.body_rect;
+        if (r.w == 0 or r.h == 0) return;
+
+        const normal_style = Style{};
+        const sel_style = Style{ .reverse = true };
+        const gutter_style = Style{ .dim = true };
+        const gutter_w: u16 = if (self.show_lines) pane.gutterWidth() else 0;
+        const text_x = r.x + gutter_w;
+        const text_w: u16 = if (r.w > gutter_w) r.w - gutter_w else 0;
+        const sel = pane.body.selectionRange();
+
+        var row: u16 = 0;
+        while (row < r.h) : (row += 1) {
+            const line_idx = pane.scroll_y + row;
+            const sy = r.y + row;
+
+            if (line_idx >= pane.body.lineCount()) {
+                if (self.show_lines and gutter_w > 0) {
+                    self.screen.putCell(r.x + gutter_w - 1, sy, '│', gutter_style);
+                }
+                continue;
+            }
+
+            if (self.show_lines and gutter_w >= 2) {
+                var num_buf: [16]u8 = undefined;
+                const num_str = std.fmt.bufPrint(&num_buf, "{d}", .{line_idx + 1}) catch "";
+                const num_w: u16 = @intCast(@min(num_str.len, gutter_w - 2));
+                const pad_x = r.x + (gutter_w - 2 - num_w);
+                _ = self.screen.drawText(pad_x, sy, num_w, num_str, gutter_style);
+                self.screen.putCell(r.x + gutter_w - 1, sy, '│', gutter_style);
+            }
+
+            if (text_w == 0) continue;
+            const lr = pane.body.lineRange(line_idx);
+            const line = pane.body.data.items[lr.start..lr.end];
+            const start_in_line = buffer_mod.utf8ColToByte(line, pane.scroll_x);
+            const slice = line[start_in_line..];
+
+            var col_idx: u16 = 0;
+            var i: usize = 0;
+            while (i < slice.len and col_idx < text_w) {
+                const byte_pos = lr.start + start_in_line + i;
+                const len = std.unicode.utf8ByteSequenceLength(slice[i]) catch 1;
+                const end = @min(i + len, slice.len);
+                const cp = std.unicode.utf8Decode(slice[i..end]) catch '?';
+                const in_sel = if (sel) |sr| (byte_pos >= sr.start and byte_pos < sr.end) else false;
+                const style = if (in_sel) sel_style else normal_style;
+
+                if (cp == '\t') {
+                    var spaces: u16 = 0;
+                    while (spaces < 4 and col_idx < text_w) : (spaces += 1) {
+                        self.screen.putCell(text_x + col_idx, sy, ' ', style);
+                        col_idx += 1;
+                    }
+                } else {
+                    self.screen.putCell(text_x + col_idx, sy, cp, style);
+                    col_idx += 1;
+                }
+                i = end;
+            }
+        }
+    }
+
+    fn renderSearchBar(self: *Editor) void {
+        const y = self.screen.height - 1;
+        const bar_style = Style{ .reverse = true };
+        self.screen.fillRect(0, y, self.screen.width, 1, ' ', bar_style);
+        const prefix = " Find: ";
+        const px = self.screen.drawText(0, y, self.screen.width, prefix, Style{ .reverse = true, .bold = true });
+        if (self.screen.width > px) {
+            _ = self.screen.drawText(px, y, self.screen.width - px, self.search_buf.data.items, bar_style);
+        }
+    }
+
+    fn updateCursor(self: *Editor) void {
+        if (self.focus == .search) {
+            const col = self.search_buf.offsetToPos(self.search_buf.cursor).col;
+            const cx: u16 = @intCast(@min(7 + col, self.screen.width - 1));
+            self.screen.setCursor(cx, self.screen.height - 1, true);
+            return;
+        }
+
+        const pane = self.layout.activePane() orelse {
+            self.screen.setCursor(0, 0, false);
+            return;
+        };
+
+        if (self.focus == .tag) {
+            const col = pane.tag.offsetToPos(pane.tag.cursor).col;
+            const rel: u16 = @intCast(col -| pane.tag_scroll_x);
+            const cx = @min(pane.tag_rect.x + 2 + rel, if (pane.tag_text_end_x > 0) pane.tag_text_end_x - 1 else pane.tag_rect.x);
+            self.screen.setCursor(cx, pane.tag_rect.y, true);
+            return;
+        }
+
+        const pos = pane.body.offsetToPos(pane.body.cursor);
+        if (pos.line < pane.scroll_y or pos.line >= pane.scroll_y + pane.body_rect.h) {
+            self.screen.setCursor(0, 0, false);
+            return;
+        }
+        const gutter: u16 = if (self.show_lines) pane.gutterWidth() else 0;
+        const rel_y: u16 = @intCast(pos.line - pane.scroll_y);
+        const rel_x: u16 = @intCast(pos.col -| pane.scroll_x);
+        const cx = @min(pane.body_rect.x + gutter + rel_x, pane.body_rect.x + pane.body_rect.w -| 1);
+        const cy = pane.body_rect.y + rel_y;
+        self.screen.setCursor(cx, cy, true);
+    }
+};
+
+fn paneButtonsTotalWidth() u16 {
+    var total: u16 = 0;
+    for (pane_buttons, 0..) |btn, idx| {
+        total += @intCast(btn.label.len);
+        if (idx + 1 < pane_buttons.len) total += 2;
+    }
+    return total;
+}
+
+fn hitPaneButton(pane: *const Pane, mx: u16) ?PaneButton {
+    const r = pane.tag_rect;
+    const btn_total = paneButtonsTotalWidth();
+    const right_reserved = btn_total + 1;
+    if (r.w < right_reserved + 1) return null;
+    var bx: u16 = r.x + r.w - right_reserved;
+    for (pane_buttons) |btn| {
+        const w: u16 = @intCast(btn.label.len);
+        if (mx >= bx and mx < bx + w) return btn.kind;
+        bx += w + 2;
+    }
+    return null;
+}
