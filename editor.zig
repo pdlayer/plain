@@ -34,11 +34,9 @@ const GlobalBtnSpec = struct {
 };
 
 const global_buttons = [_]GlobalBtnSpec{
-    .{ .kind = .new_pane, .label = " New " },
-    .{ .kind = .new_col, .label = " NewCol " },
-    .{ .kind = .lines, .label = " Lines " },
-    .{ .kind = .save_all, .label = " SaveAll " },
-    .{ .kind = .exit, .label = " Exit " },
+    .{ .kind = .new_col, .label = "NewCol" },
+    .{ .kind = .lines, .label = "Lines" },
+    .{ .kind = .exit, .label = "Exit" },
 };
 
 const PaneBtnSpec = struct {
@@ -48,10 +46,10 @@ const PaneBtnSpec = struct {
 
 const pane_buttons = [_]PaneBtnSpec{
     .{ .kind = .new, .label = "New" },
-    .{ .kind = .save, .label = "Save" },
     .{ .kind = .copy, .label = "Copy" },
     .{ .kind = .cut, .label = "Cut" },
     .{ .kind = .paste, .label = "Paste" },
+    .{ .kind = .save, .label = "Save" },
     .{ .kind = .close, .label = "X" },
 };
 
@@ -97,7 +95,6 @@ pub const Editor = struct {
 
         if (files.len == 0) {
             _ = try ed.layout.addColumn("");
-            ed.setStatus("Ctrl+S Save | Ctrl+F Find | Ctrl+Q Exit | Ctrl+Click Open | Alt+Enter Run");
         } else {
             for (files, 0..) |path, i| {
                 const pane = if (i == 0)
@@ -621,7 +618,7 @@ pub const Editor = struct {
     }
 
     fn handleGlobalBarClick(self: *Editor, x: u16) !void {
-        var cur_x: u16 = 0;
+        var cur_x: u16 = 1;
         for (global_buttons) |btn| {
             const w: u16 = @intCast(btn.label.len);
             if (x >= cur_x and x < cur_x + w) {
@@ -652,7 +649,7 @@ pub const Editor = struct {
                 }
                 return;
             }
-            cur_x += w + 1;
+            cur_x += w + 2;
         }
     }
 
@@ -915,22 +912,18 @@ pub const Editor = struct {
     }
 
     fn renderGlobalBar(self: *Editor) void {
-        const bar_style = Style{ .reverse = true };
-        const btn_style = Style{ .reverse = true, .bold = true };
+        const bar_style = Style{ .dim = true, .underline = true };
+        const btn_style = Style{ .underline = true };
         self.screen.fillRect(0, 0, self.screen.width, 1, ' ', bar_style);
 
-        var x: u16 = 0;
+        var x: u16 = 1;
         for (global_buttons) |btn| {
             if (x >= self.screen.width) break;
             const drawn = self.screen.drawText(x, 0, self.screen.width - x, btn.label, btn_style);
-            x += drawn;
-            if (x < self.screen.width) {
-                self.screen.putCell(x, 0, '│', bar_style);
-                x += 1;
-            }
+            x += drawn + 2;
         }
 
-        // Right-aligned cursor pos + status message
+        // Right-aligned cursor pos or status message
         var right_buf: [320]u8 = undefined;
         const right_text = blk: {
             if (self.status_len > 0) {
@@ -938,13 +931,13 @@ pub const Editor = struct {
             }
             if (self.layout.activePane()) |p| {
                 const pos = p.body.offsetToPos(p.body.cursor);
-                break :blk std.fmt.bufPrint(&right_buf, "Ln {d}, Col {d}  plain", .{ pos.line + 1, pos.col + 1 }) catch "plain";
+                break :blk std.fmt.bufPrint(&right_buf, "Ln {d}, Col {d}", .{ pos.line + 1, pos.col + 1 }) catch "";
             }
-            break :blk "plain";
+            break :blk "";
         };
 
         const avail = if (self.screen.width > x + 2) self.screen.width - (x + 2) else 0;
-        if (avail > 0) {
+        if (avail > 0 and right_text.len > 0) {
             const text_len: u16 = @intCast(@min(buffer_mod.utf8Count(right_text), avail));
             const start_x = self.screen.width - 1 - text_len;
             _ = self.screen.drawText(start_x, 0, avail, right_text, bar_style);
@@ -980,26 +973,21 @@ pub const Editor = struct {
         else
             Style{ .dim = true, .underline = true };
 
-        const btn_style = if (is_active)
-            Style{ .underline = true }
-        else
-            Style{ .dim = true, .underline = true };
+        const btn_style = Style{ .dim = true, .underline = true };
 
         self.screen.fillRect(r.x, r.y, r.w, 1, ' ', tag_style);
 
         // Compute total width of right-aligned buttons (+ 1 col right padding)
         const btn_total = paneButtonsTotalWidth();
         const right_reserved: u16 = btn_total + 1;
-        const text_start_offset: u16 = 2; // marker + space
+        const text_start_offset: u16 = 2; // leading space + dirty marker
         const text_avail: u16 = if (r.w > right_reserved + text_start_offset + 1)
             r.w - right_reserved - text_start_offset - 1
         else
             0;
 
-        // Active / dirty marker on columns 0..1 of tag
-        const active_ch: u21 = if (is_active) '▸' else ' ';
+        // Dirty marker on column 1 of tag
         const dirty_ch: u21 = if (pane.body.isDirty()) '*' else ' ';
-        self.screen.putCell(r.x, r.y, active_ch, tag_style);
         if (r.w > 1) self.screen.putCell(r.x + 1, r.y, dirty_ch, tag_style);
 
         // Editable tag text
