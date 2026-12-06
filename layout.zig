@@ -14,10 +14,11 @@ pub const Rect = struct {
 
 pub const PaneButton = enum {
     new,
-    save,
+    zerox,
     copy,
     cut,
     paste,
+    save,
     close,
 };
 
@@ -35,10 +36,41 @@ pub const ButtonBox = struct {
     label: []const u8,
 };
 
+pub const SharedBuffer = struct {
+    allocator: std.mem.Allocator,
+    buf: Buffer,
+    ref_count: usize = 1,
+
+    pub fn create(allocator: std.mem.Allocator) !*SharedBuffer {
+        const sb = try allocator.create(SharedBuffer);
+        errdefer allocator.destroy(sb);
+        sb.* = .{
+            .allocator = allocator,
+            .buf = try Buffer.init(allocator),
+            .ref_count = 1,
+        };
+        return sb;
+    }
+
+    pub fn retain(self: *SharedBuffer) void {
+        self.ref_count += 1;
+    }
+
+    pub fn release(self: *SharedBuffer) void {
+        self.ref_count -= 1;
+        if (self.ref_count == 0) {
+            self.buf.deinit();
+            self.allocator.destroy(self);
+        }
+    }
+};
+
 pub const Pane = struct {
     allocator: std.mem.Allocator,
     tag: Buffer,
-    body: Buffer,
+    shared: *SharedBuffer,
+    body: *Buffer,
+    saved_cursor: usize = 0,
     scroll_y: usize = 0,
     scroll_x: usize = 0,
     tag_scroll_x: usize = 0,
@@ -55,6 +87,22 @@ pub const Pane = struct {
     tag_text_end_x: u16 = 0,
 
     pub fn create(allocator: std.mem.Allocator, initial_tag: []const u8) !*Pane {
+        const sb = try SharedBuffer.create(allocator);
+        errdefer sb.release();
+        return createWithShared(allocator, initial_tag, sb);
+    }
+
+    pub fn createZerox(allocator: std.mem.Allocator, src: *Pane) !*Pane {
+        src.shared.retain();
+        errdefer src.shared.release();
+        const clone = try createWithShared(allocator, src.tag.data.items, src.shared);
+        clone.scroll_y = src.scroll_y;
+        clone.scroll_x = src.scroll_x;
+        clone.saved_cursor = src.body.cursor;
+        return clone;
+    }
+
+    fn createWithShared(allocator: std.mem.Allocator, initial_tag: []const u8, sb: *SharedBuffer) !*Pane {
         const p = try allocator.create(Pane);
         errdefer allocator.destroy(p);
         var tag = try Buffer.init(allocator);
@@ -62,11 +110,11 @@ pub const Pane = struct {
         try tag.setTextRaw(initial_tag);
         tag.cursor = tag.data.items.len;
 
-        const body = try Buffer.init(allocator);
         p.* = .{
             .allocator = allocator,
             .tag = tag,
-            .body = body,
+            .shared = sb,
+            .body = &sb.buf,
         };
         return p;
     }
@@ -74,7 +122,7 @@ pub const Pane = struct {
     pub fn destroy(self: *Pane) void {
         if (self.recovery_path) |rp| self.allocator.free(rp);
         self.tag.deinit();
-        self.body.deinit();
+        self.shared.release();
         self.allocator.destroy(self);
     }
 
@@ -191,6 +239,15 @@ pub const Layout = struct {
         self.active_col = col_idx;
         self.active_pane = self.columns.items[col_idx].panes.items.len - 1;
         return pane;
+    }
+
+    pub fn addZeroxToColumn(self: *Layout, col_idx: usize, src: *Pane) !*Pane {
+        const target_col = if (col_idx < self.columns.items.len) col_idx else 0;
+        const clone = try Pane.createZerox(self.allocator, src);
+        try self.columns.items[target_col].panes.append(self.allocator, clone);
+        self.active_col = target_col;
+        self.active_pane = self.columns.items[target_col].panes.items.len - 1;
+        return clone;
     }
 
     pub fn activePane(self: *Layout) ?*Pane {
@@ -398,4 +455,13 @@ test "layout computes columns and panes cleanly" {
     try std.testing.expect(try layout.moveActivePaneColumn(1));
     try std.testing.expectEqual(@as(usize, 1), layout.columns.items[0].panes.items.len);
     try std.testing.expectEqual(@as(usize, 2), layout.columns.items[1].panes.items.len);
+
+    // Zerox shares the same underlying buffer across panes
+    const orig = layout.activePane().?;
+    try orig.body.insertText("shared text");
+    const clone = try layout.addZeroxToColumn(layout.active_col, orig);
+    try std.testing.expectEqual(@as(usize, 2), orig.shared.ref_count);
+    try std.testing.expectEqualStrings("shared text", clone.body.data.items);
+    try clone.body.insertText("!");
+    try std.testing.expectEqualStrings("shared text!", orig.body.data.items);
 }

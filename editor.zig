@@ -52,6 +52,7 @@ const PaneBtnSpec = struct {
 
 const pane_buttons = [_]PaneBtnSpec{
     .{ .kind = .new, .label = "New" },
+    .{ .kind = .zerox, .label = "Zerox" },
     .{ .kind = .copy, .label = "Copy" },
     .{ .kind = .cut, .label = "Cut" },
     .{ .kind = .paste, .label = "Paste" },
@@ -314,8 +315,27 @@ pub const Editor = struct {
             .goto_line => &self.goto_buf,
             .pipe_cmd => &self.pipe_buf,
             .tag => if (self.layout.activePane()) |p| &p.tag else null,
-            .body => if (self.layout.activePane()) |p| &p.body else null,
+            .body => if (self.layout.activePane()) |p| p.body else null,
         };
+    }
+
+    fn switchActivePane(self: *Editor, new_col: usize, new_pane: usize) void {
+        if (new_col == self.layout.active_col and new_pane == self.layout.active_pane) return;
+        const old_pane = self.layout.activePane();
+        if (old_pane) |op| {
+            op.saved_cursor = op.body.cursor;
+        }
+        self.layout.active_col = new_col;
+        self.layout.active_pane = new_pane;
+        if (self.layout.activePane()) |np| {
+            if (old_pane) |op| {
+                if (op.shared == np.shared) {
+                    np.body.cursor = @min(np.saved_cursor, np.body.data.items.len);
+                    np.body.anchor = null;
+                    np.body.desired_col = null;
+                }
+            }
+        }
     }
 
     fn handlePromptKey(self: *Editor, ke: term.KeyEvent) !bool {
@@ -696,8 +716,9 @@ pub const Editor = struct {
                             self.setStatus("Moved pane left");
                         }
                     } else if (self.layout.active_col > 0) {
-                        self.layout.active_col -= 1;
-                        self.layout.active_pane = @min(self.layout.active_pane, self.layout.columns.items[self.layout.active_col].panes.items.len - 1);
+                        const nc = self.layout.active_col - 1;
+                        const np = @min(self.layout.active_pane, self.layout.columns.items[nc].panes.items.len - 1);
+                        self.switchActivePane(nc, np);
                         self.focus = .body;
                     }
                     return;
@@ -708,8 +729,9 @@ pub const Editor = struct {
                             self.setStatus("Moved pane right");
                         }
                     } else if (self.layout.active_col + 1 < self.layout.columns.items.len) {
-                        self.layout.active_col += 1;
-                        self.layout.active_pane = @min(self.layout.active_pane, self.layout.columns.items[self.layout.active_col].panes.items.len - 1);
+                        const nc = self.layout.active_col + 1;
+                        const np = @min(self.layout.active_pane, self.layout.columns.items[nc].panes.items.len - 1);
+                        self.switchActivePane(nc, np);
                         self.focus = .body;
                     }
                     return;
@@ -725,7 +747,7 @@ pub const Editor = struct {
                             }
                         }
                     } else if (self.layout.active_pane > 0) {
-                        self.layout.active_pane -= 1;
+                        self.switchActivePane(self.layout.active_col, self.layout.active_pane - 1);
                         self.focus = .body;
                     }
                     return;
@@ -743,7 +765,7 @@ pub const Editor = struct {
                     } else {
                         const col = &self.layout.columns.items[self.layout.active_col];
                         if (self.layout.active_pane + 1 < col.panes.items.len) {
-                            self.layout.active_pane += 1;
+                            self.switchActivePane(self.layout.active_col, self.layout.active_pane + 1);
                             self.focus = .body;
                         }
                     }
@@ -823,7 +845,7 @@ pub const Editor = struct {
 
         self.warn_exit = false;
         const pane = self.layout.activePane() orelse return;
-        const buf = if (self.focus == .tag) &pane.tag else &pane.body;
+        const buf = if (self.focus == .tag) &pane.tag else pane.body;
 
         switch (ke.key) {
             .escape => {
@@ -1050,8 +1072,7 @@ pub const Editor = struct {
                 }
 
                 const hit = self.findPaneAt(me.x, me.y) orelse return;
-                self.layout.active_col = hit.col;
-                self.layout.active_pane = hit.pane;
+                self.switchActivePane(hit.col, hit.pane);
                 const pane = self.layout.columns.items[hit.col].panes.items[hit.pane];
 
                 // Tag bar click
@@ -1200,8 +1221,7 @@ pub const Editor = struct {
     }
 
     fn handlePaneButton(self: *Editor, col_idx: usize, pane_idx: usize, btn: PaneButton) !void {
-        self.layout.active_col = col_idx;
-        self.layout.active_pane = pane_idx;
+        self.switchActivePane(col_idx, pane_idx);
         self.warn_exit = false;
         switch (btn) {
             .new => {
@@ -1209,6 +1229,7 @@ pub const Editor = struct {
                 self.focus = .body;
                 self.setStatus("New pane");
             },
+            .zerox => try self.actionZerox(),
             .save => try self.actionSaveActive(),
             .copy => try self.actionCopy(),
             .cut => try self.actionCut(),
@@ -1229,12 +1250,15 @@ pub const Editor = struct {
 
     fn actionCloseActive(self: *Editor) void {
         const pane = self.layout.activePane() orelse return;
-        if (pane.body.isDirty() and !pane.warn_unsaved) {
+        const last_view = (pane.shared.ref_count <= 1);
+        if (last_view and pane.body.isDirty() and !pane.warn_unsaved) {
             pane.warn_unsaved = true;
             self.setStatus("Unsaved changes — press X / Ctrl+W again to close");
             return;
         }
-        self.removePaneRecovery(pane);
+        if (last_view) {
+            self.removePaneRecovery(pane);
+        }
         _ = self.layout.closePane(self.layout.active_col, self.layout.active_pane);
         if (self.layout.columns.items.len == 0) {
             self.running = false;
@@ -1403,33 +1427,10 @@ pub const Editor = struct {
 
     fn actionZerox(self: *Editor) !void {
         const src = self.layout.activePane() orelse return;
-        const tag_copy = try self.allocator.dupe(u8, src.tag.data.items);
-        defer self.allocator.free(tag_copy);
-        const body_copy = try self.allocator.dupe(u8, src.body.data.items);
-        defer self.allocator.free(body_copy);
-
-        const src_cursor = src.body.cursor;
-        const src_scroll_y = src.scroll_y;
-        const src_scroll_x = src.scroll_x;
-        const src_mtime = src.body.disk_mtime;
-        const src_is_dir = src.body.is_dir;
-        const src_use_tabs = src.body.use_tabs;
-        const src_indent_w = src.body.indent_width;
-        const src_dirty = src.body.isDirty();
-
-        const clone = try self.layout.addPaneToColumn(self.layout.active_col, tag_copy);
-        try clone.body.setTextRaw(body_copy);
-        clone.body.cursor = @min(src_cursor, clone.body.data.items.len);
-        clone.scroll_y = src_scroll_y;
-        clone.scroll_x = src_scroll_x;
-        clone.body.disk_mtime = src_mtime;
-        clone.body.is_dir = src_is_dir;
-        clone.body.use_tabs = src_use_tabs;
-        clone.body.indent_width = src_indent_w;
-        if (src_dirty) clone.body.saved_undo_depth = null;
-
+        src.saved_cursor = src.body.cursor;
+        _ = try self.layout.addZeroxToColumn(self.layout.active_col, src);
         self.focus = .body;
-        self.setStatus("Zerox: cloned pane");
+        self.setStatus("Zerox: opened live view");
     }
 
     fn completeTagPath(self: *Editor) !void {
@@ -1869,7 +1870,7 @@ pub const Editor = struct {
         const gutter_w: u16 = if (self.show_lines) pane.gutterWidth() else 0;
         const text_x = r.x + gutter_w;
         const text_w: u16 = if (r.w > gutter_w) r.w - gutter_w else 0;
-        const sel = pane.body.selectionRange();
+        const sel = if (is_active) pane.body.selectionRange() else null;
         const brackets = if (is_active) pane.body.matchingBracket() else null;
         const highlight_query: []const u8 = if (is_active and
             (self.focus == .search or self.focus == .replace_find or self.focus == .replace_with))

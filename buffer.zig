@@ -681,19 +681,53 @@ pub const Buffer = struct {
         const token = line[num_start..num_end];
         var out_buf: [64]u8 = undefined;
         const formatted: []const u8 = if (is_hex) blk: {
-            const val = std.fmt.parseInt(u64, token[2..], 16) catch return false;
+            const digits = token[2..];
+            const val = std.fmt.parseInt(u64, digits, 16) catch return false;
             const new_val: u64 = if (delta >= 0)
-                val +% @as(u64, @intCast(delta))
+                val +| @as(u64, @intCast(delta))
             else
                 val -| @as(u64, @intCast(-delta));
-            break :blk if (is_upper_hex)
-                std.fmt.bufPrint(&out_buf, "0x{X}", .{new_val}) catch return false
+            const min_w: usize = if (digits.len > 1 and digits[0] == '0') digits.len else 1;
+            var raw_buf: [32]u8 = undefined;
+            const raw = if (is_upper_hex)
+                std.fmt.bufPrint(&raw_buf, "{X}", .{new_val}) catch return false
             else
-                std.fmt.bufPrint(&out_buf, "0x{x}", .{new_val}) catch return false;
+                std.fmt.bufPrint(&raw_buf, "{x}", .{new_val}) catch return false;
+            var idx: usize = 0;
+            out_buf[idx] = '0';
+            idx += 1;
+            out_buf[idx] = if (token[1] == 'X') 'X' else 'x';
+            idx += 1;
+            if (raw.len < min_w) {
+                const pad = min_w - raw.len;
+                @memset(out_buf[idx .. idx + pad], '0');
+                idx += pad;
+            }
+            @memcpy(out_buf[idx .. idx + raw.len], raw);
+            idx += raw.len;
+            break :blk out_buf[0..idx];
         } else blk: {
             const val = std.fmt.parseInt(i64, token, 10) catch return false;
-            const new_val = val +% delta;
-            break :blk std.fmt.bufPrint(&out_buf, "{d}", .{new_val}) catch return false;
+            const new_val = if (delta >= 0) val +| delta else val -| (-delta);
+            const digits = if (token[0] == '-') token[1..] else token;
+            const min_w: usize = if (digits.len > 1 and digits[0] == '0') digits.len else 1;
+            const neg = new_val < 0;
+            const abs_val: u64 = @abs(new_val);
+            var raw_buf: [32]u8 = undefined;
+            const raw = std.fmt.bufPrint(&raw_buf, "{d}", .{abs_val}) catch return false;
+            var idx: usize = 0;
+            if (neg) {
+                out_buf[idx] = '-';
+                idx += 1;
+            }
+            if (raw.len < min_w) {
+                const pad = min_w - raw.len;
+                @memset(out_buf[idx .. idx + pad], '0');
+                idx += pad;
+            }
+            @memcpy(out_buf[idx .. idx + raw.len], raw);
+            idx += raw.len;
+            break :blk out_buf[0..idx];
         };
 
         try self.replaceRange(lr.start + num_start, lr.start + num_end, formatted);
@@ -1727,4 +1761,25 @@ test "buffer indent detection, toggleCommentLines, and incrementNumberAtCursor" 
     b.cursor = 21;
     try std.testing.expect(try b.incrementNumberAtCursor(1));
     try std.testing.expectEqualStrings("x = 42; y = -2; z = 0x20;", b.data.items);
+
+    // Edge cases: -1 -> 0, 0x05 -> 0x06, 0x0f -> 0x10, 007 -> 008, UTF-8 text
+    try b.setTextRaw("привет -1 0x05 0x0f 007");
+    b.cursor = 0; // on Cyrillic 'п'
+    try std.testing.expect(!try b.incrementNumberAtCursor(1));
+
+    b.cursor = std.mem.indexOf(u8, b.data.items, "-1").?;
+    try std.testing.expect(try b.incrementNumberAtCursor(1));
+    try std.testing.expectEqualStrings("привет 0 0x05 0x0f 007", b.data.items);
+
+    b.cursor = std.mem.indexOf(u8, b.data.items, "0x05").?;
+    try std.testing.expect(try b.incrementNumberAtCursor(1));
+    try std.testing.expectEqualStrings("привет 0 0x06 0x0f 007", b.data.items);
+
+    b.cursor = std.mem.indexOf(u8, b.data.items, "0x0f").?;
+    try std.testing.expect(try b.incrementNumberAtCursor(1));
+    try std.testing.expectEqualStrings("привет 0 0x06 0x10 007", b.data.items);
+
+    b.cursor = std.mem.indexOf(u8, b.data.items, "007").?;
+    try std.testing.expect(try b.incrementNumberAtCursor(1));
+    try std.testing.expectEqualStrings("привет 0 0x06 0x10 008", b.data.items);
 }
