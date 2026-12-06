@@ -13,30 +13,30 @@ pub fn parseFileTarget(token: []const u8) FileTarget {
     var trimmed = std.mem.trim(u8, token, " \t\r\n");
     if (trimmed.len == 0) return .{ .path = "" };
 
-    // Strip trailing punctuation like ':' or '.'
     while (trimmed.len > 0 and trimmed[trimmed.len - 1] == ':') {
         trimmed = trimmed[0 .. trimmed.len - 1];
     }
 
-    // Check for path:line:col or path:line
-    if (std.mem.lastIndexOfScalar(u8, trimmed, ':')) |last_colon| {
-        const tail = trimmed[last_colon + 1 ..];
-        if (std.fmt.parseInt(usize, tail, 10)) |num1| {
-            const before = trimmed[0..last_colon];
-            if (std.mem.lastIndexOfScalar(u8, before, ':')) |prev_colon| {
-                const mid = before[prev_colon + 1 ..];
-                if (std.fmt.parseInt(usize, mid, 10)) |num0| {
-                    return .{
-                        .path = before[0..prev_colon],
-                        .line = if (num0 > 0) num0 - 1 else 0,
-                        .col = if (num1 > 0) num1 - 1 else 0,
-                    };
+    // Parse left-to-right so rg/grep lines like "src/main.zig:42:7:const" work too
+    if (std.mem.indexOfScalar(u8, trimmed, ':')) |c1| {
+        const path = trimmed[0..c1];
+        const rest1 = trimmed[c1 + 1 ..];
+        const c2 = std.mem.indexOfScalar(u8, rest1, ':');
+        const line_str = if (c2) |idx| rest1[0..idx] else rest1;
+        if (std.fmt.parseInt(usize, line_str, 10)) |line_num| {
+            var col_opt: ?usize = null;
+            if (c2) |idx| {
+                const rest2 = rest1[idx + 1 ..];
+                const c3 = std.mem.indexOfScalar(u8, rest2, ':');
+                const col_str = if (c3) |idx3| rest2[0..idx3] else rest2;
+                if (std.fmt.parseInt(usize, col_str, 10)) |col_num| {
+                    col_opt = if (col_num > 0) col_num - 1 else 0;
                 } else |_| {}
             }
             return .{
-                .path = before,
-                .line = if (num1 > 0) num1 - 1 else 0,
-                .col = null,
+                .path = path,
+                .line = if (line_num > 0) line_num - 1 else 0,
+                .col = col_opt,
             };
         } else |_| {}
     }
@@ -376,6 +376,11 @@ test "parseFileTarget extracts path, line and col" {
     const c = parseFileTarget("README.md");
     try std.testing.expectEqualStrings("README.md", c.path);
     try std.testing.expectEqual(@as(?usize, null), c.line);
+
+    const d = parseFileTarget("editor.zig:42:10:const");
+    try std.testing.expectEqualStrings("editor.zig", d.path);
+    try std.testing.expectEqual(@as(?usize, 41), d.line);
+    try std.testing.expectEqual(@as(?usize, 9), d.col);
 }
 
 test "runShellWithStdin pipes data through command" {

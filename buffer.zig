@@ -1323,6 +1323,10 @@ pub const Buffer = struct {
     }
 
     pub fn loadFromPath(self: *Buffer, io: std.Io, path: []const u8) !void {
+        try self.loadFromPathWidth(io, path, 80);
+    }
+
+    pub fn loadFromPathWidth(self: *Buffer, io: std.Io, path: []const u8, pane_width: u16) !void {
         const cwd = std.Io.Dir.cwd();
 
         if (cwd.openDir(io, path, .{ .iterate = true })) |dir_val| {
@@ -1335,6 +1339,8 @@ pub const Buffer = struct {
                 entries.deinit(self.allocator);
             }
 
+            try entries.append(self.allocator, try self.allocator.dupe(u8, "../"));
+
             var it = dir.iterate();
             while (try it.next(io)) |entry| {
                 const suffix: []const u8 = if (entry.kind == .directory) "/" else "";
@@ -1342,24 +1348,21 @@ pub const Buffer = struct {
                 try entries.append(self.allocator, item);
             }
 
-            std.mem.sort([]u8, entries.items, {}, struct {
-                fn lessThan(_: void, a: []u8, b: []u8) bool {
-                    const a_dir = std.mem.endsWith(u8, a, "/");
-                    const b_dir = std.mem.endsWith(u8, b, "/");
-                    if (a_dir != b_dir) return a_dir;
-                    return std.mem.order(u8, a, b) == .lt;
-                }
-            }.lessThan);
-
-            var out = std.ArrayList(u8).empty;
-            defer out.deinit(self.allocator);
-            try out.appendSlice(self.allocator, "../\n");
-            for (entries.items) |name| {
-                try out.appendSlice(self.allocator, name);
-                try out.append(self.allocator, '\n');
+            if (entries.items.len > 1) {
+                std.mem.sort([]u8, entries.items[1..], {}, struct {
+                    fn lessThan(_: void, a: []u8, b: []u8) bool {
+                        const a_dir = std.mem.endsWith(u8, a, "/");
+                        const b_dir = std.mem.endsWith(u8, b, "/");
+                        if (a_dir != b_dir) return a_dir;
+                        return std.mem.order(u8, a, b) == .lt;
+                    }
+                }.lessThan);
             }
 
-            try self.setTextRaw(out.items);
+            const formatted = try formatDirColumns(self.allocator, entries.items, pane_width);
+            defer self.allocator.free(formatted);
+
+            try self.setTextRaw(formatted);
             self.is_dir = true;
             return;
         } else |_| {}
@@ -1503,6 +1506,46 @@ pub const Buffer = struct {
         self.disk_mtime = queryFileMtime(io, target_path);
     }
 };
+
+fn formatDirColumns(allocator: std.mem.Allocator, entries: []const []u8, pane_width: u16) ![]u8 {
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    if (entries.len == 0) return out.toOwnedSlice(allocator);
+
+    var max_w: usize = 0;
+    for (entries) |name| {
+        max_w = @max(max_w, utf8Count(name));
+    }
+    const col_w = max_w + 2;
+    const avail: usize = @max(pane_width, 1);
+    const num_cols: usize = @max(avail / col_w, 1);
+    const num_rows: usize = (entries.len + num_cols - 1) / num_cols;
+
+    var row: usize = 0;
+    while (row < num_rows) : (row += 1) {
+        var col: usize = 0;
+        while (col < num_cols) : (col += 1) {
+            const idx = col * num_rows + row;
+            if (idx >= entries.len) continue;
+            const name = entries[idx];
+            try out.appendSlice(allocator, name);
+
+            // Pad between columns (no trailing spaces on the last item of a row)
+            const next_idx = (col + 1) * num_rows + row;
+            if (col + 1 < num_cols and next_idx < entries.len) {
+                const name_w = utf8Count(name);
+                const pad = col_w -| name_w;
+                var p: usize = 0;
+                while (p < pad) : (p += 1) {
+                    try out.append(allocator, ' ');
+                }
+            }
+        }
+        try out.append(allocator, '\n');
+    }
+
+    return out.toOwnedSlice(allocator);
+}
 
 fn queryFileMtime(io: std.Io, path: []const u8) ?Mtime {
     if (path.len == 0) return null;
@@ -1782,4 +1825,23 @@ test "buffer indent detection, toggleCommentLines, and incrementNumberAtCursor" 
     b.cursor = std.mem.indexOf(u8, b.data.items, "007").?;
     try std.testing.expect(try b.incrementNumberAtCursor(1));
     try std.testing.expectEqualStrings("привет 0 0x06 0x10 008", b.data.items);
+}
+
+test "formatDirColumns arranges entries into acme-style multi-column grid" {
+    var items = [_][]u8{
+        @constCast("../"),
+        @constCast("src/"),
+        @constCast("LICENSE"),
+        @constCast("Makefile"),
+        @constCast("README.md"),
+        @constCast("main.zig"),
+    };
+    const grid = try formatDirColumns(std.testing.allocator, &items, 40);
+    defer std.testing.allocator.free(grid);
+    // max_w = 9 ("README.md"), col_w = 11, num_cols = 40/11 = 3, num_rows = 2
+    try std.testing.expectEqualStrings(
+        "../        LICENSE    README.md\n" ++
+            "src/       Makefile   main.zig\n",
+        grid,
+    );
 }

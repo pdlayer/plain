@@ -154,9 +154,22 @@ pub const Pane = struct {
     }
 
     /// Any text after the first token in the tag can be run directly as a shell command.
+    /// If the tag itself starts with a built-in command or '|', '<', '>', returns the whole tag.
     pub fn tagCommand(self: *const Pane) []const u8 {
-        const trimmed = std.mem.trimStart(u8, self.tag.data.items, " \t");
+        const trimmed = std.mem.trim(u8, self.tag.data.items, " \t\r\n");
         if (trimmed.len == 0) return "";
+        if (trimmed[0] == '|' or trimmed[0] == '<' or trimmed[0] == '>') return trimmed;
+        if (std.ascii.eqlIgnoreCase(trimmed, "diff") or
+            std.ascii.eqlIgnoreCase(trimmed, "zerox") or
+            std.ascii.eqlIgnoreCase(trimmed, "dump") or
+            std.ascii.eqlIgnoreCase(trimmed, "load") or
+            std.ascii.eqlIgnoreCase(trimmed, "watch") or
+            std.ascii.startsWithIgnoreCase(trimmed, "watch ") or
+            std.ascii.startsWithIgnoreCase(trimmed, "dump ") or
+            std.ascii.startsWithIgnoreCase(trimmed, "load "))
+        {
+            return trimmed;
+        }
         if (std.mem.indexOfAny(u8, trimmed, " \t")) |idx| {
             return std.mem.trim(u8, trimmed[idx + 1 ..], " \t\r\n");
         }
@@ -433,6 +446,26 @@ pub const Layout = struct {
         const total_weight = left.weight + right.weight;
         left.weight = @max((total_weight * new_left_px) / total_px, 10);
         right.weight = @max(total_weight - left.weight, 10);
+    }
+
+    pub fn resizePaneVertical(self: *Layout, col_idx: usize, pane_idx: usize, new_y: u16) void {
+        if (col_idx >= self.columns.items.len or pane_idx == 0) return;
+        const col = &self.columns.items[col_idx];
+        if (pane_idx >= col.panes.items.len) return;
+
+        const above = col.panes.items[pane_idx - 1];
+        const below = col.panes.items[pane_idx];
+        const total_px = above.rect.h + below.rect.h;
+        if (total_px < 6) return;
+
+        const min_y = above.rect.y + 3;
+        const max_y = above.rect.y + total_px - 3;
+        const clamped_y = std.math.clamp(new_y, min_y, max_y);
+        const new_above_px: u32 = clamped_y - above.rect.y;
+
+        const total_weight = above.weight + below.weight;
+        above.weight = @max((total_weight * new_above_px) / total_px, 10);
+        below.weight = @max(total_weight - above.weight, 10);
     }
 };
 

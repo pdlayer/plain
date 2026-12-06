@@ -18,6 +18,7 @@ pub const Language = enum {
     makefile,
     nix,
     sql,
+    diff,
 };
 
 pub const Token = enum(u8) {
@@ -47,7 +48,7 @@ pub fn lineCommentPrefix(lang: Language) ?[]const u8 {
         .zig, .rust, .c, .go, .js, .json => "//",
         .python, .shell, .toml, .yaml, .makefile, .nix => "#",
         .sql => "--",
-        .markdown, .none => null,
+        .markdown, .diff, .none => null,
     };
 }
 
@@ -75,6 +76,7 @@ pub fn detectLanguage(path: []const u8) Language {
     const base = if (std.mem.lastIndexOfScalar(u8, path, '/')) |s| path[s + 1 ..] else path;
     if (base.len == 0) return .none;
 
+    if (std.mem.eql(u8, base, "+Diff")) return .diff;
     if (std.mem.eql(u8, base, "Makefile") or
         std.mem.eql(u8, base, "BSDmakefile") or
         std.mem.eql(u8, base, "GNUmakefile") or
@@ -114,6 +116,7 @@ pub fn detectLanguage(path: []const u8) Language {
     if (std.mem.eql(u8, ext, "mk")) return .makefile;
     if (std.mem.eql(u8, ext, "nix")) return .nix;
     if (std.mem.eql(u8, ext, "sql")) return .sql;
+    if (std.mem.eql(u8, ext, "diff") or std.mem.eql(u8, ext, "patch")) return .diff;
 
     return .none;
 }
@@ -232,6 +235,18 @@ pub fn highlightLine(lang: Language, line: []const u8, initial: LineState, out: 
 
     if (lang == .markdown) {
         highlightMarkdown(line, out);
+        return .normal;
+    }
+    if (lang == .diff) {
+        if (std.mem.startsWith(u8, line, "+++") or std.mem.startsWith(u8, line, "---")) {
+            @memset(out, .keyword);
+        } else if (std.mem.startsWith(u8, line, "@@")) {
+            @memset(out, .number);
+        } else if (line[0] == '+') {
+            @memset(out, .string);
+        } else if (line[0] == '-') {
+            @memset(out, .jump);
+        }
         return .normal;
     }
 

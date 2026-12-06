@@ -7,6 +7,9 @@ const exec = @import("exec.zig");
 const layout_mod = @import("layout.zig");
 const recovery = @import("recovery.zig");
 const syntax = @import("syntax.zig");
+const diff_mod = @import("diff.zig");
+const config_mod = @import("config.zig");
+const session_mod = @import("session.zig");
 
 const Screen = screen_mod.Screen;
 const Style = screen_mod.Style;
@@ -25,6 +28,7 @@ const FocusTarget = enum {
     replace_with,
     goto_line,
     pipe_cmd,
+    grep_cmd,
 };
 
 const DragMode = union(enum) {
@@ -32,6 +36,17 @@ const DragMode = union(enum) {
     select_body: struct { col: usize, pane: usize },
     select_tag: struct { col: usize, pane: usize },
     resize_col: usize,
+    resize_pane: struct { col: usize, pane: usize },
+};
+
+const JumpEntry = struct {
+    path: []u8,
+    cursor: usize,
+    scroll_y: usize,
+
+    fn deinit(self: *JumpEntry, allocator: std.mem.Allocator) void {
+        allocator.free(self.path);
+    }
 };
 
 const GlobalBtnSpec = struct {
@@ -71,9 +86,17 @@ pub const Editor = struct {
     replace_buf: Buffer,
     goto_buf: Buffer,
     pipe_buf: Buffer,
+    grep_buf: Buffer,
+    cfg: config_mod.Config = .{},
+    cfg_watcher: config_mod.ConfigWatcher = .{},
+    watch_cmd: ?[]u8 = null,
+    jump_back: std.ArrayList(JumpEntry) = .empty,
+    jump_forward: std.ArrayList(JumpEntry) = .empty,
     focus: FocusTarget = .body,
     show_lines: bool = false,
     syntax_enabled: bool = true,
+    auto_pairs: bool = true,
+    scroll_lines: usize = 3,
     running: bool = true,
     warn_exit: bool = false,
     pending_save: bool = false,
@@ -92,7 +115,7 @@ pub const Editor = struct {
     status_msg: [256]u8 = undefined,
     status_len: usize = 0,
 
-    pub fn init(allocator: std.mem.Allocator, io: std.Io, files: []const []const u8, stdin_data: ?[]const u8) !Editor {
+    pub fn init(allocator: std.mem.Allocator, io: std.Io, files: []const []const u8, stdin_data: ?[]const u8, resume_session: bool) !Editor {
         var terminal = try term.Terminal.init(allocator);
         errdefer terminal.deinit();
 
@@ -110,6 +133,11 @@ pub const Editor = struct {
         errdefer goto_buf.deinit();
         var pipe_buf = try Buffer.init(allocator);
         errdefer pipe_buf.deinit();
+        var grep_buf = try Buffer.init(allocator);
+        errdefer grep_buf.deinit();
+
+        const cfg = config_mod.loadConfig(allocator, io);
+        const cfg_watcher = config_mod.ConfigWatcher.init(allocator);
 
         var ed = Editor{
             .allocator = allocator,
@@ -122,6 +150,13 @@ pub const Editor = struct {
             .replace_buf = replace_buf,
             .goto_buf = goto_buf,
             .pipe_buf = pipe_buf,
+            .grep_buf = grep_buf,
+            .cfg = cfg,
+            .cfg_watcher = cfg_watcher,
+            .show_lines = cfg.line_numbers,
+            .syntax_enabled = cfg.syntax,
+            .auto_pairs = cfg.auto_pairs,
+            .scroll_lines = cfg.scroll_lines,
         };
 
         if (stdin_data) |data| {
@@ -129,9 +164,14 @@ pub const Editor = struct {
             try pane.body.setTextRaw(data);
         }
 
-        if (files.len == 0 and stdin_data == null) {
-            _ = try ed.layout.addColumn("");
-        } else {
+        if (resume_session and files.len == 0 and stdin_data == null) {
+            ed.actionLoadSession(null) catch {};
+        }
+
+        if (files.len == 0 and ed.layout.columns.items.len == 0) {
+            const p = try ed.layout.addColumn("");
+            p.body.indent_width = cfg.tab_width;
+        } else if (files.len > 0) {
             for (files, 0..) |path, i| {
                 const pane = if (ed.layout.columns.items.len == 0)
                     try ed.layout.addColumn(path)
@@ -141,6 +181,7 @@ pub const Editor = struct {
                     try ed.layout.addColumn(path)
                 else
                     try ed.layout.addPaneToColumn(ed.layout.columns.items.len - 1, path);
+                pane.body.indent_width = cfg.tab_width;
                 ed.loadPaneWithRecovery(pane, path);
             }
             ed.layout.active_col = 0;
@@ -151,6 +192,13 @@ pub const Editor = struct {
     }
 
     pub fn deinit(self: *Editor) void {
+        if (self.watch_cmd) |w| self.allocator.free(w);
+        for (self.jump_back.items) |*j| j.deinit(self.allocator);
+        self.jump_back.deinit(self.allocator);
+        for (self.jump_forward.items) |*j| j.deinit(self.allocator);
+        self.jump_forward.deinit(self.allocator);
+        self.cfg_watcher.deinit();
+        self.grep_buf.deinit();
         self.pipe_buf.deinit();
         self.goto_buf.deinit();
         self.replace_buf.deinit();
@@ -180,6 +228,9 @@ pub const Editor = struct {
             try self.render();
             const ev = try self.terminal.pollEvent(250);
             try self.handleEvent(ev);
+            if (self.cfg_watcher.checkReload()) {
+                self.reloadConfigLive();
+            }
             self.autosave_ticks += 1;
             if (self.autosave_ticks >= 8) {
                 self.autosave_ticks = 0;
@@ -188,8 +239,19 @@ pub const Editor = struct {
         }
     }
 
+    fn reloadConfigLive(self: *Editor) void {
+        const cfg = config_mod.loadConfig(self.allocator, self.io);
+        self.cfg = cfg;
+        self.show_lines = cfg.line_numbers;
+        self.syntax_enabled = cfg.syntax;
+        self.auto_pairs = cfg.auto_pairs;
+        self.scroll_lines = cfg.scroll_lines;
+        self.setStatus("Config reloaded");
+    }
+
     fn loadPaneWithRecovery(self: *Editor, pane: *Pane, path: []const u8) void {
-        pane.body.loadFromPath(self.io, path) catch |err| {
+        const w: u16 = if (pane.body_rect.w > 0) pane.body_rect.w else self.screen.width;
+        pane.body.loadFromPathWidth(self.io, path, w) catch |err| {
             self.setStatusFmt("Open failed ({s}): {s}", .{ path, @errorName(err) });
             return;
         };
@@ -303,7 +365,7 @@ pub const Editor = struct {
 
     fn hasBottomBar(self: *const Editor) bool {
         return switch (self.focus) {
-            .search, .replace_find, .replace_with, .goto_line, .pipe_cmd => true,
+            .search, .replace_find, .replace_with, .goto_line, .pipe_cmd, .grep_cmd => true,
             .body, .tag => false,
         };
     }
@@ -314,6 +376,7 @@ pub const Editor = struct {
             .replace_with => &self.replace_buf,
             .goto_line => &self.goto_buf,
             .pipe_cmd => &self.pipe_buf,
+            .grep_cmd => &self.grep_buf,
             .tag => if (self.layout.activePane()) |p| &p.tag else null,
             .body => if (self.layout.activePane()) |p| p.body else null,
         };
@@ -393,6 +456,13 @@ pub const Editor = struct {
                         self.focus = .body;
                         if (cmd.len > 0) {
                             try self.pipeActiveThroughCommand(cmd);
+                        }
+                    },
+                    .grep_cmd => {
+                        const query = std.mem.trim(u8, self.grep_buf.data.items, " \t\r\n");
+                        self.focus = .body;
+                        if (query.len > 0) {
+                            try self.runProjectSearch(query);
                         }
                     },
                     else => {},
@@ -511,6 +581,7 @@ pub const Editor = struct {
 
         const ln = if (line_num > 0) line_num - 1 else 0;
         const cl = if (col_num > 0) col_num - 1 else 0;
+        try self.recordJump();
         pane.body.setCursorLineCol(ln, cl, false);
         pane.ensureCursorVisible(self.show_lines);
         self.setStatusFmt("Line {d}", .{ln + 1});
@@ -793,6 +864,28 @@ pub const Editor = struct {
                         try self.actionSearchWordUnderCursor();
                         return;
                     },
+                    'g' => {
+                        self.warn_exit = false;
+                        self.focus = .grep_cmd;
+                        self.grep_buf.selectAll();
+                        self.setStatus("Project search into +Search");
+                        return;
+                    },
+                    'v' => {
+                        self.warn_exit = false;
+                        try self.actionShowDiff();
+                        return;
+                    },
+                    '[' => {
+                        self.warn_exit = false;
+                        try self.actionJumpBack();
+                        return;
+                    },
+                    ']' => {
+                        self.warn_exit = false;
+                        try self.actionJumpForward();
+                        return;
+                    },
                     'n' => {
                         self.warn_exit = false;
                         try self.actionFindNextQuick();
@@ -930,7 +1023,11 @@ pub const Editor = struct {
             .char => |cp| {
                 if (!ke.mods.ctrl and !ke.mods.alt) {
                     if (self.focus == .body) {
-                        try buf.insertCodepointAutoPair(cp);
+                        if (self.auto_pairs) {
+                            try buf.insertCodepointAutoPair(cp);
+                        } else {
+                            try buf.insertCodepoint(cp);
+                        }
                         pane.warn_unsaved = false;
                     } else {
                         try buf.insertCodepoint(cp);
@@ -962,10 +1059,10 @@ pub const Editor = struct {
                 if (self.findPaneAt(me.x, me.y)) |hit| {
                     const pane = self.layout.columns.items[hit.col].panes.items[hit.pane];
                     if (me.kind == .scroll_up) {
-                        pane.scroll_y -|= 3;
+                        pane.scroll_y -|= self.scroll_lines;
                     } else {
                         const max_scroll = if (pane.body.lineCount() > 1) pane.body.lineCount() - 1 else 0;
-                        pane.scroll_y = @min(pane.scroll_y + 3, max_scroll);
+                        pane.scroll_y = @min(pane.scroll_y + self.scroll_lines, max_scroll);
                     }
                 }
             },
@@ -999,6 +1096,9 @@ pub const Editor = struct {
                     .resize_col => |sep_idx| {
                         self.layout.resizeColumnSeparator(sep_idx, me.x);
                     },
+                    .resize_pane => |target| {
+                        self.layout.resizePaneVertical(target.col, target.pane, me.y);
+                    },
                     .select_body => |target| {
                         if (target.col < self.layout.columns.items.len and
                             target.pane < self.layout.columns.items[target.col].panes.items.len)
@@ -1014,7 +1114,13 @@ pub const Editor = struct {
                             target.pane < self.layout.columns.items[target.col].panes.items.len)
                         {
                             const pane = self.layout.columns.items[target.col].panes.items[target.pane];
-                            self.placeTagCursorFromMouse(pane, me.x, true);
+                            // Dragging a non-top pane's header vertically resizes the pane split
+                            if (target.pane > 0 and me.y != pane.tag_rect.y) {
+                                self.drag = .{ .resize_pane = .{ .col = target.col, .pane = target.pane } };
+                                self.layout.resizePaneVertical(target.col, target.pane, me.y);
+                            } else {
+                                self.placeTagCursorFromMouse(pane, me.x, true);
+                            }
                         }
                     },
                 }
@@ -1244,6 +1350,7 @@ pub const Editor = struct {
             self.setStatus("Unsaved changes — press Exit / Ctrl+Q again to quit");
             return;
         }
+        self.actionDumpSession(null) catch {};
         self.clearRecoveryAll();
         self.running = false;
     }
@@ -1293,6 +1400,7 @@ pub const Editor = struct {
         pane.warn_external = false;
         pane.warn_reload = false;
         self.setStatusFmt("Saved {s}", .{path});
+        try self.runWatchIfActive();
     }
 
     fn actionReloadActive(self: *Editor) !void {
@@ -1307,7 +1415,8 @@ pub const Editor = struct {
             self.setStatus("Unsaved changes — press Alt+R again to reload from disk");
             return;
         }
-        pane.body.loadFromPath(self.io, path) catch |err| {
+        const w: u16 = if (pane.body_rect.w > 0) pane.body_rect.w else self.screen.width;
+        pane.body.loadFromPathWidth(self.io, path, w) catch |err| {
             self.setStatusFmt("Reload failed ({s}): {s}", .{ path, @errorName(err) });
             return;
         };
@@ -1350,6 +1459,7 @@ pub const Editor = struct {
         } else {
             self.setStatusFmt("Saved {d} file(s)", .{saved});
         }
+        if (saved > 0) try self.runWatchIfActive();
     }
 
     fn actionToggleComment(self: *Editor) !void {
@@ -1602,6 +1712,70 @@ pub const Editor = struct {
             try self.actionZerox();
             return;
         }
+        if (std.ascii.eqlIgnoreCase(trimmed, "diff")) {
+            try self.actionShowDiff();
+            return;
+        }
+        if (std.ascii.eqlIgnoreCase(trimmed, "dump") or std.ascii.startsWithIgnoreCase(trimmed, "dump ")) {
+            const arg = if (trimmed.len > 4) std.mem.trim(u8, trimmed[4..], " \t") else "";
+            try self.actionDumpSession(if (arg.len > 0) arg else null);
+            return;
+        }
+        if (std.ascii.eqlIgnoreCase(trimmed, "load") or std.ascii.startsWithIgnoreCase(trimmed, "load ")) {
+            const arg = if (trimmed.len > 4) std.mem.trim(u8, trimmed[4..], " \t") else "";
+            try self.actionLoadSession(if (arg.len > 0) arg else null);
+            return;
+        }
+        if (std.ascii.eqlIgnoreCase(trimmed, "watch") or std.ascii.startsWithIgnoreCase(trimmed, "watch ")) {
+            const arg = if (trimmed.len > 5) std.mem.trim(u8, trimmed[5..], " \t") else "";
+            try self.actionSetWatch(arg);
+            return;
+        }
+
+        // Acme-style '< cmd': insert stdout at cursor
+        if (trimmed[0] == '<') {
+            const sub = std.mem.trim(u8, trimmed[1..], " \t\r\n");
+            if (sub.len == 0) {
+                self.setStatus("Empty '<' command");
+                return;
+            }
+            const output = exec.runShellCommand(self.allocator, sub, 2 * 1024 * 1024) catch |err| {
+                self.setStatusFmt("Exec failed: {s}", .{@errorName(err)});
+                return;
+            };
+            defer self.allocator.free(output);
+            if (self.layout.activePane()) |p| {
+                try p.body.insertText(output);
+                p.warn_unsaved = false;
+                p.ensureCursorVisible(self.show_lines);
+                self.focus = .body;
+                self.setStatusFmt("Inserted {d} bytes from: {s}", .{ output.len, sub });
+            }
+            return;
+        }
+
+        // Acme-style '> cmd': send selection (or whole buffer) to cmd stdin, show result in +Output
+        if (trimmed[0] == '>') {
+            const sub = std.mem.trim(u8, trimmed[1..], " \t\r\n");
+            if (sub.len == 0) {
+                self.setStatus("Empty '>' command");
+                return;
+            }
+            const pane = self.layout.activePane() orelse return;
+            const range = pane.body.selectionRange() orelse buffer_mod.Range{
+                .start = 0,
+                .end = pane.body.data.items.len,
+            };
+            const input = pane.body.data.items[range.start..range.end];
+            const res = exec.runShellWithStdin(self.allocator, sub, input, 2 * 1024 * 1024) catch |err| {
+                self.setStatusFmt("Exec failed: {s}", .{@errorName(err)});
+                return;
+            };
+            defer self.allocator.free(res.output);
+            try self.showNamedPane("+Output", res.output, true);
+            self.setStatusFmt("> {s} (exit {d}, {d} bytes)", .{ sub, res.exit_code, res.output.len });
+            return;
+        }
 
         // Acme-style pipe: leading '|' pipes selection (or entire buffer) through shell command
         if (trimmed[0] == '|') {
@@ -1653,23 +1827,349 @@ pub const Editor = struct {
     }
 
     fn showOutputPane(self: *Editor, output: []const u8) !void {
-        const out_tag = "+Output";
-        const out_pane = if (self.layout.findPaneByPath(out_tag)) |found| blk: {
-            self.layout.active_col = found.col;
-            self.layout.active_pane = found.pane;
+        try self.showNamedPane("+Output", output, true);
+    }
+
+    fn showNamedPane(self: *Editor, tag_name: []const u8, output: []const u8, focus_pane: bool) !void {
+        const prev_col = self.layout.active_col;
+        const prev_pane = self.layout.active_pane;
+        const out_pane = if (self.layout.findPaneByPath(tag_name)) |found| blk: {
+            if (focus_pane) self.switchActivePane(found.col, found.pane);
             break :blk self.layout.columns.items[found.col].panes.items[found.pane];
         } else blk: {
             const target_col = if (self.layout.columns.items.len > 1)
                 (self.layout.active_col + 1) % self.layout.columns.items.len
             else
                 0;
-            break :blk try self.layout.addPaneToColumn(target_col, out_tag);
+            const p = try self.layout.addPaneToColumn(target_col, tag_name);
+            if (!focus_pane) {
+                self.layout.active_col = prev_col;
+                self.layout.active_pane = prev_pane;
+            }
+            break :blk p;
         };
 
         try out_pane.body.setTextRaw(output);
         out_pane.scroll_y = 0;
         out_pane.scroll_x = 0;
+        if (focus_pane) self.focus = .body;
+    }
+
+    fn actionSetWatch(self: *Editor, cmd: []const u8) !void {
+        if (self.watch_cmd) |old| {
+            self.allocator.free(old);
+            self.watch_cmd = null;
+        }
+        if (cmd.len == 0) {
+            self.setStatus("Watch disabled");
+            return;
+        }
+        self.watch_cmd = try self.allocator.dupe(u8, cmd);
+        self.setStatusFmt("Watch set: {s}", .{cmd});
+        try self.runWatchIfActive();
+    }
+
+    fn runWatchIfActive(self: *Editor) !void {
+        const cmd = self.watch_cmd orelse return;
+        const output = exec.runShellCommand(self.allocator, cmd, 2 * 1024 * 1024) catch return;
+        defer self.allocator.free(output);
+        try self.showNamedPane("+Output", output, false);
+    }
+
+    fn actionShowDiff(self: *Editor) !void {
+        const pane = self.layout.activePane() orelse return;
+        const path = pane.filePath();
+        if (path.len == 0 or pane.body.is_dir) {
+            self.setStatus("No file to diff");
+            return;
+        }
+
+        // Read on-disk file directly in Zig (zero external processes)
+        var disk_data = std.ArrayList(u8).empty;
+        defer disk_data.deinit(self.allocator);
+
+        if (std.Io.Dir.cwd().openFile(self.io, path, .{})) |file_val| {
+            var file = file_val;
+            defer file.close(self.io);
+            var buf: [8192]u8 = undefined;
+            var reader = file.reader(self.io, &buf);
+            while (true) {
+                const chunk = reader.interface.take(4096) catch |err| switch (err) {
+                    error.EndOfStream => {
+                        const rem = reader.interface.buffered();
+                        if (rem.len > 0) {
+                            try disk_data.appendSlice(self.allocator, rem);
+                            reader.interface.toss(rem.len);
+                        }
+                        break;
+                    },
+                    else => break,
+                };
+                try disk_data.appendSlice(self.allocator, chunk);
+            }
+        } else |_| {}
+
+        const diff_text = try diff_mod.unifiedDiff(
+            self.allocator,
+            path,
+            "buffer",
+            disk_data.items,
+            pane.body.data.items,
+        );
+        defer self.allocator.free(diff_text);
+
+        try self.showNamedPane("+Diff", diff_text, true);
+        self.setStatusFmt("Diff: {s}", .{path});
+    }
+
+    fn runProjectSearch(self: *Editor, query: []const u8) !void {
+        var out = std.ArrayList(u8).empty;
+        defer out.deinit(self.allocator);
+
+        var matches: usize = 0;
+        try self.searchDirRecursive(".", query, 0, &out, &matches);
+
+        const body: []const u8 = if (out.items.len > 0) out.items else "(no matches)\n";
+        try self.showNamedPane("+Search", body, true);
+        self.setStatusFmt("Search: {s} ({d} match(es))", .{ query, matches });
+    }
+
+    fn searchDirRecursive(
+        self: *Editor,
+        dir_path: []const u8,
+        query: []const u8,
+        depth: usize,
+        out: *std.ArrayList(u8),
+        matches: *usize,
+    ) !void {
+        if (depth > 16 or matches.* >= 2000 or out.items.len >= 2 * 1024 * 1024) return;
+
+        const cwd = std.Io.Dir.cwd();
+        var dir = cwd.openDir(self.io, dir_path, .{ .iterate = true }) catch return;
+        defer dir.close(self.io);
+
+        var it = dir.iterate();
+        while (it.next(self.io) catch null) |entry| {
+            if (matches.* >= 2000 or out.items.len >= 2 * 1024 * 1024) break;
+            if (entry.kind == .directory) {
+                if (shouldSkipSearchDir(entry.name)) continue;
+                const sub = if (std.mem.eql(u8, dir_path, "."))
+                    try self.allocator.dupe(u8, entry.name)
+                else
+                    try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ dir_path, entry.name });
+                defer self.allocator.free(sub);
+                try self.searchDirRecursive(sub, query, depth + 1, out, matches);
+            } else if (entry.kind == .file) {
+                const file_path = if (std.mem.eql(u8, dir_path, "."))
+                    try self.allocator.dupe(u8, entry.name)
+                else
+                    try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ dir_path, entry.name });
+                defer self.allocator.free(file_path);
+                try self.searchSingleFile(file_path, query, out, matches);
+            }
+        }
+    }
+
+    fn searchSingleFile(
+        self: *Editor,
+        file_path: []const u8,
+        query: []const u8,
+        out: *std.ArrayList(u8),
+        matches: *usize,
+    ) !void {
+        const cwd = std.Io.Dir.cwd();
+        const st = cwd.statFile(self.io, file_path, .{}) catch return;
+        if (st.size == 0 or st.size > 4 * 1024 * 1024) return;
+
+        const file = cwd.openFile(self.io, file_path, .{}) catch return;
+        defer file.close(self.io);
+
+        var content = std.ArrayList(u8).empty;
+        defer content.deinit(self.allocator);
+        var buf: [8192]u8 = undefined;
+        var reader = file.reader(self.io, &buf);
+        while (true) {
+            const chunk = reader.interface.take(4096) catch |err| switch (err) {
+                error.EndOfStream => {
+                    const rem = reader.interface.buffered();
+                    if (rem.len > 0) {
+                        try content.appendSlice(self.allocator, rem);
+                        reader.interface.toss(rem.len);
+                    }
+                    break;
+                },
+                else => return,
+            };
+            try content.appendSlice(self.allocator, chunk);
+        }
+
+        // Skip binary files (NUL byte in prefix)
+        const probe_len = @min(content.items.len, 512);
+        if (std.mem.indexOfScalar(u8, content.items[0..probe_len], 0) != null) return;
+
+        var line_num: usize = 1;
+        var line_start: usize = 0;
+        const data = content.items;
+        while (line_start <= data.len and matches.* < 2000 and out.items.len < 2 * 1024 * 1024) {
+            const nl = std.mem.indexOfScalarPos(u8, data, line_start, '\n');
+            const line_end = nl orelse data.len;
+            const line = data[line_start..line_end];
+
+            if (std.mem.indexOf(u8, line, query)) |col_idx| {
+                const preview = if (line.len > 200) line[0..200] else line;
+                const formatted = try std.fmt.allocPrint(self.allocator, "{s}:{d}:{d}:{s}\n", .{
+                    file_path,
+                    line_num,
+                    col_idx + 1,
+                    preview,
+                });
+                defer self.allocator.free(formatted);
+                try out.appendSlice(self.allocator, formatted);
+                matches.* += 1;
+            }
+
+            if (nl) |pos| {
+                line_start = pos + 1;
+                line_num += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn recordJump(self: *Editor) !void {
+        const pane = self.layout.activePane() orelse return;
+        const path = pane.filePath();
+        if (path.len == 0) return;
+
+        for (self.jump_forward.items) |*j| j.deinit(self.allocator);
+        self.jump_forward.clearRetainingCapacity();
+
+        if (self.jump_back.items.len >= 64) {
+            var old = self.jump_back.orderedRemove(0);
+            old.deinit(self.allocator);
+        }
+        try self.jump_back.append(self.allocator, .{
+            .path = try self.allocator.dupe(u8, path),
+            .cursor = pane.body.cursor,
+            .scroll_y = pane.scroll_y,
+        });
+    }
+
+    fn jumpToEntry(self: *Editor, entry: JumpEntry) !void {
+        const dest_pane = if (self.layout.findPaneByPath(entry.path)) |found| blk: {
+            self.switchActivePane(found.col, found.pane);
+            break :blk self.layout.columns.items[found.col].panes.items[found.pane];
+        } else blk: {
+            const p = try self.layout.addPaneToColumn(self.layout.active_col, entry.path);
+            self.loadPaneWithRecovery(p, entry.path);
+            break :blk p;
+        };
+        dest_pane.body.cursor = @min(entry.cursor, dest_pane.body.data.items.len);
+        dest_pane.body.anchor = null;
+        dest_pane.scroll_y = entry.scroll_y;
+        dest_pane.ensureCursorVisible(self.show_lines);
         self.focus = .body;
+    }
+
+    fn actionJumpBack(self: *Editor) !void {
+        if (self.jump_back.items.len == 0) {
+            self.setStatus("Jump history empty");
+            return;
+        }
+        if (self.layout.activePane()) |cur| {
+            const p = cur.filePath();
+            if (p.len > 0) {
+                try self.jump_forward.append(self.allocator, .{
+                    .path = try self.allocator.dupe(u8, p),
+                    .cursor = cur.body.cursor,
+                    .scroll_y = cur.scroll_y,
+                });
+            }
+        }
+        var target = self.jump_back.pop().?;
+        defer target.deinit(self.allocator);
+        try self.jumpToEntry(target);
+        self.setStatusFmt("Jump back: {s}", .{target.path});
+    }
+
+    fn actionJumpForward(self: *Editor) !void {
+        if (self.jump_forward.items.len == 0) {
+            self.setStatus("Jump forward empty");
+            return;
+        }
+        if (self.layout.activePane()) |cur| {
+            const p = cur.filePath();
+            if (p.len > 0) {
+                try self.jump_back.append(self.allocator, .{
+                    .path = try self.allocator.dupe(u8, p),
+                    .cursor = cur.body.cursor,
+                    .scroll_y = cur.scroll_y,
+                });
+            }
+        }
+        var target = self.jump_forward.pop().?;
+        defer target.deinit(self.allocator);
+        try self.jumpToEntry(target);
+        self.setStatusFmt("Jump forward: {s}", .{target.path});
+    }
+
+    fn actionDumpSession(self: *Editor, custom_path: ?[]const u8) !void {
+        var owned: ?[]u8 = null;
+        defer if (owned) |o| self.allocator.free(o);
+        const path = if (custom_path) |cp| cp else blk: {
+            owned = session_mod.defaultSessionPath(self.allocator) catch return;
+            break :blk owned.?;
+        };
+        session_mod.dumpSession(self.allocator, self.io, path, &self.layout) catch |err| {
+            self.setStatusFmt("Dump failed: {s}", .{@errorName(err)});
+            return;
+        };
+        self.setStatus("Session saved");
+    }
+
+    fn actionLoadSession(self: *Editor, custom_path: ?[]const u8) !void {
+        var owned: ?[]u8 = null;
+        defer if (owned) |o| self.allocator.free(o);
+        const path = if (custom_path) |cp| cp else blk: {
+            owned = session_mod.defaultSessionPath(self.allocator) catch return;
+            break :blk owned.?;
+        };
+        const entries = session_mod.loadSession(self.allocator, self.io, path) catch |err| {
+            self.setStatusFmt("Load session failed: {s}", .{@errorName(err)});
+            return;
+        };
+        defer {
+            for (entries) |e| self.allocator.free(e.path);
+            self.allocator.free(entries);
+        }
+        if (entries.len == 0) return;
+
+        // Clear existing panes only if loading an explicit session or starting fresh
+        while (self.layout.columns.items.len > 0) {
+            _ = self.layout.closePane(0, 0);
+        }
+
+        for (entries) |e| {
+            while (self.layout.columns.items.len <= e.col) {
+                const p = try self.layout.addColumn(e.path);
+                if (self.layout.columns.items.len - 1 == e.col) {
+                    self.loadPaneWithRecovery(p, e.path);
+                    p.body.cursor = @min(e.cursor, p.body.data.items.len);
+                    p.scroll_y = e.scroll_y;
+                    break;
+                }
+            } else {
+                const p = try self.layout.addPaneToColumn(e.col, e.path);
+                self.loadPaneWithRecovery(p, e.path);
+                p.body.cursor = @min(e.cursor, p.body.data.items.len);
+                p.scroll_y = e.scroll_y;
+            }
+        }
+        self.layout.active_col = 0;
+        self.layout.active_pane = 0;
+        self.focus = .body;
+        self.setStatusFmt("Loaded session ({d} panes)", .{entries.len});
     }
 
     fn actionOpenUnderCursor(self: *Editor) !void {
@@ -1680,6 +2180,7 @@ pub const Editor = struct {
             self.setStatus("No file path under cursor");
             return;
         }
+        try self.recordJump();
 
         // Resolve relative to current directory buffer if active pane is a directory
         var resolved_owned: ?[]u8 = null;
@@ -1767,14 +2268,14 @@ pub const Editor = struct {
     }
 
     fn renderColumns(self: *Editor) void {
-        const sep_style = Style{ .dim = true };
+        const sep_style = Style{ .fg = .bright_black, .dim = true };
         for (self.layout.columns.items, 0..) |col, ci| {
-            // Vertical separator to the right of every column except the last
+            // Thin vertical separator to the right of every column except the last
             if (ci + 1 < self.layout.columns.items.len) {
                 const sep_x = col.rect.x + col.rect.w;
                 var y: u16 = col.rect.y;
                 while (y < col.rect.y + col.rect.h) : (y += 1) {
-                    self.screen.putCell(sep_x, y, '│', sep_style);
+                    self.screen.putCell(sep_x, y, '▏', sep_style);
                 }
             }
 
@@ -1999,6 +2500,12 @@ pub const Editor = struct {
                     _ = self.screen.drawText(px, y, self.screen.width - px, self.pipe_buf.data.items, bar_style);
                 }
             },
+            .grep_cmd => {
+                const px = self.screen.drawText(0, y, self.screen.width, " Grep: ", label_style);
+                if (self.screen.width > px) {
+                    _ = self.screen.drawText(px, y, self.screen.width - px, self.grep_buf.data.items, bar_style);
+                }
+            },
             else => {},
         }
     }
@@ -2018,6 +2525,7 @@ pub const Editor = struct {
                 },
                 .goto_line => @intCast(@min(13 + self.goto_buf.offsetToPos(self.goto_buf.cursor).col, self.screen.width - 1)),
                 .pipe_cmd => @intCast(@min(8 + self.pipe_buf.offsetToPos(self.pipe_buf.cursor).col, self.screen.width - 1)),
+                .grep_cmd => @intCast(@min(7 + self.grep_buf.offsetToPos(self.grep_buf.cursor).col, self.screen.width - 1)),
                 else => 0,
             };
             self.screen.setCursor(cx, y, true);
@@ -2050,6 +2558,16 @@ pub const Editor = struct {
         self.screen.setCursor(cx, cy, true);
     }
 };
+
+fn shouldSkipSearchDir(name: []const u8) bool {
+    return std.mem.eql(u8, name, ".git") or
+        std.mem.eql(u8, name, ".zig-cache") or
+        std.mem.eql(u8, name, "zig-out") or
+        std.mem.eql(u8, name, "target") or
+        std.mem.eql(u8, name, "node_modules") or
+        std.mem.eql(u8, name, ".cache") or
+        std.mem.eql(u8, name, "bldroot");
+}
 
 fn isInQueryMatch(line: []const u8, byte_idx: usize, query: []const u8) bool {
     if (query.len == 0 or line.len < query.len) return false;

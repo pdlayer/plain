@@ -1,0 +1,221 @@
+.Dd December 6, 2026
+.Dt PLAIN 1
+.Os
+.Sh NAME
+.Nm plain
+.Nd minimal tiling TUI text editor
+.Sh SYNOPSIS
+.Nm
+.Op Fl h | Fl -help
+.Op Fl v | Fl -version
+.Op Fl r | Fl -resume
+.Op Ar file_or_dir ...
+.Sh DESCRIPTION
+.Nm
+is a fast, dependency-free terminal text editor combining familiar
+.Xr micro 1 Ns -style
+keybindings with
+.Xr acme 1 Ns -style
+column tiling, editable pane tags, live shared views
+.Pq Zerox ,
+and mouse chords.
+.Pp
+When standard input is not a terminal
+.Pq for example, Ql git diff | plain ,
+.Nm
+reads standard input into a
+.Ql +stdin
+pane and opens
+.Pa /dev/tty
+for interactive control.
+.Sh OPTIONS
+.Bl -tag -width Ds
+.It Fl h , Fl -help
+Print usage summary and shortcuts, then exit.
+.It Fl v , Fl -version
+Print the version string and exit.
+.It Fl r , Fl -resume
+Restore the last saved session for the current working directory.
+.El
+.Sh KEYBINDINGS
+.Bl -tag -width "Alt+Shift+Left/Right"
+.It Ic Ctrl+S
+Save active pane atomically
+.Pq temp file + fsync + rename .
+.It Ic Ctrl+C , Ctrl+X , Ctrl+V
+Copy, cut, or paste using OSC 52 and the system clipboard
+.Pq Nm pbcopy , Nm wl-copy , Nm xclip , Nm xsel .
+.It Ic Ctrl+Z , Ctrl+Y
+Undo / redo
+.Pq grouped by word and compound action .
+.It Ic Ctrl+F
+Find in the active pane
+.Pq highlights all visible matches .
+.It Ic Alt+F
+Search the word under the cursor without opening the find bar.
+.It Ic F3 , Shift+F3
+Jump to next / previous search match
+.Pq also Ic Alt+N / Ic Alt+P .
+.It Ic Alt+G
+Search across project files in-process
+.Pq no external commands
+into a
+.Ql +Search
+pane.
+.It Ic Ctrl+H , Alt+H
+Find and replace
+.Pq Ic Tab No switches fields, Ic Enter No replaces next, Ic Ctrl+A No replaces all .
+.It Ic Ctrl+G
+Go to
+.Ar line Ns Op : Ns Ar col .
+.It Ic Ctrl+/
+Toggle line comments for the current line or selected block.
+.It Ic Alt+= , Alt+-
+Increment or decrement the decimal or
+.Ql 0x
+hexadecimal number under the cursor.
+.It Ic Alt+D
+.Em Zerox :
+open a second live view sharing the same buffer.
+.It Ic Alt+V
+Show a built-in unified diff of unsaved changes against disk in
+.Ql +Diff .
+.It Ic Alt+[ , Alt+]
+Jump backward / forward in location history.
+.It Ic Ctrl+P
+Pipe selection
+.Pq or entire buffer
+through a shell command.
+.It Ic Ctrl+Backspace , Alt+Backspace
+Delete word backward.
+.It Ic Ctrl+D , Ctrl+K
+Duplicate line/selection; delete current line(s).
+.It Ic Ctrl+Up/Down
+Move current line(s) up or down
+.Pq also Ic Alt+Shift+Up/Down .
+.It Ic Tab , Shift+Tab
+Indent or outdent using per-filetype/auto-detected tabs or spaces; in a pane
+tag,
+.Ic Tab
+completes file paths.
+.It Ic Ctrl+N , Ctrl+W , Ctrl+Q
+New pane, close active pane, or exit
+.Pq press twice if unsaved .
+.It Ic Ctrl+L , Alt+S , Alt+R , Alt+T
+Toggle ghost line numbers; toggle ANSI syntax highlighting; reload active file
+from disk; toggle focus between tag and body.
+.It Ic Alt+Arrows
+Move focus between panes and columns.
+.It Ic Alt+Shift+Left/Right
+Move active pane to an adjacent column.
+.It Ic Alt+O , Ctrl+O
+Open
+.Ar path Ns Op : Ns Ar line Ns Op : Ns Ar col
+or directory under the cursor.
+.It Ic Alt+Enter , Ctrl+R
+Run the selected command or tag command into
+.Ql +Output .
+.El
+.Sh MOUSE
+.Bl -tag -width "Drag separator"
+.It Ic LMB + RMB
+Save active pane
+.Pq either press order .
+.It Ic LMB + MMB
+Cut selection or current line
+.Pq either press order .
+.It Ic RMB + MMB
+Paste at cursor
+.Pq either press order .
+.It Ic Right Click
+Open file,
+.Ar path Ns : Ns Ar line ,
+or directory under the cursor.
+.It Ic Middle Click
+Run command,
+.Ql |cmd ,
+.Ql <cmd ,
+.Ql >cmd ,
+or built-in tag command.
+.It Ic Double / Triple Click
+Select word
+.Pq or open entry in a directory buffer
+/ select line.
+.It Ic Drag header
+Resize a pane vertically within its column.
+.It Ic Drag separator
+Resize adjacent columns horizontally.
+.El
+.Sh TAG COMMANDS
+Text after the file path in a pane header can be executed with
+.Ic Enter ,
+.Ic Alt+Enter ,
+or
+.Ic Middle Click :
+.Bl -tag -width "Watch <cmd>"
+.It Cm | Ar cmd
+Pipe selection
+.Pq or buffer
+through
+.Ar cmd
+and replace it with standard output.
+.It Cm < Ar cmd
+Insert standard output of
+.Ar cmd
+at the cursor.
+.It Cm > Ar cmd
+Send selection
+.Pq or buffer
+to
+.Ar cmd
+and display output in
+.Ql +Output .
+.It Cm Watch Op Ar cmd
+Re-run
+.Ar cmd
+into
+.Ql +Output
+after every save
+.Pq bare Cm Watch No disables watching .
+.It Cm Diff
+Open a built-in unified diff against disk in
+.Ql +Diff .
+.It Cm Zerox
+Open a second live view of the current buffer.
+.It Cm Dump Op Ar file
+Save current columns, files, and cursor positions.
+.It Cm Load Op Ar file
+Restore a previously saved session.
+.El
+.Sh CONFIGURATION
+.Nm
+reads
+.Pa $XDG_CONFIG_HOME/plain/config
+.Pq or Pa ~/.config/plain/config
+on startup and reloads it automatically on Linux via
+.Xr inotify 7 :
+.Bd -literal -offset indent
+line_numbers = false
+syntax = true
+auto_pairs = true
+tab_width = 4
+scroll_lines = 3
+.Ed
+.Sh FILES
+.Bl -tag -width Ds
+.It Pa $XDG_CONFIG_HOME/plain/config
+User configuration file
+.Pq default Pa ~/.config/plain/config .
+.It Pa $XDG_STATE_HOME/plain/recovery/
+Atomic crash-recovery drafts
+.Pq mode 0600 ,
+cleaned up on normal save, close, or exit.
+.It Pa $XDG_STATE_HOME/plain/sessions/
+Saved per-directory sessions for
+.Fl -resume ,
+.Cm Dump ,
+and
+.Cm Load .
+.El
+.Sh AUTHORS
+.An pdlayer

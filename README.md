@@ -4,18 +4,18 @@ Minimal tiling TUI text editor written in Zig — `micro`-like controls with `ac
 
 ## Features
 
-- **Acme-style tiling**: columns left-to-right, panes stacked top-to-bottom, draggable column separators, and keyboard pane movement (`Alt+Shift+Left/Right`).
+- **Acme-style tiling**: columns left-to-right, panes stacked top-to-bottom, draggable column separators and pane headers (vertical resize), live shared views (`Zerox`), `Dump`/`Load` sessions (`plain --resume`), and keyboard pane movement (`Alt+Shift+Left/Right`).
 - **Editable pane tags & clickable buttons**: edit the file path or append a shell command right in the pane header; click `New`, `Copy`, `Cut`, `Paste`, `Save`, `X` with LMB.
 - **Familiar editing**: grouped word-level Undo/Redo (`Ctrl+Z`/`Ctrl+Y`), auto-closing brackets/quotes (`()`, `[]`, `{}`, `""`, `''`), matching bracket highlight, block `Tab`/`Shift+Tab`, `Ctrl+Backspace` word delete, `Ctrl+D` duplicate line/selection, `Ctrl+K` delete line(s), `Ctrl+Up/Down` move line(s), and double/triple-click selection.
-- **Search, replace & navigation**: `Ctrl+F` (highlights all matches), `Ctrl+H` / `Alt+H` find & replace, `Ctrl+G` go to `line[:col]`, ghost line numbers (`Ctrl+L` / `Lines`).
-- **ANSI syntax highlighting**: built-in, zero-dependency highlighting for Zig, Rust, C/C++, Python, Shell/`PKGBUILD`, Go, JS/TS, JSON, TOML/INI, YAML, Markdown, Makefile, Nix, and SQL (`Alt+S` to toggle). Uses standard terminal ANSI colors and windows long/minified lines so rendering stays fast.
-- **Mouse chords & Unix integration**:
-  - `LMB + RMB` (either order): **Save**
-  - `LMB + MMB` (either order): **Cut**
-  - `RMB + MMB` (either order): **Paste**
-  - `Right Click` / `Ctrl+Click` / `Alt+O`: **Open** `path[:line[:col]]` or directory listing in a tile (double-click opens entries in directory buffers)
-  - `Middle Click` / `Alt+Enter`: **Run** command into `+Output`, or prefix with `|` (or press `Ctrl+P`) to pipe selection/buffer through a shell command
+- **Search, replace & navigation**: `Ctrl+F` (highlights all matches), `Alt+F` / `F3` / `Shift+F3` quick word search, `Alt+G` built-in pure-Zig project search into `+Search`, `Ctrl+H` / `Alt+H` find & replace, `Ctrl+G` go to `line[:col]`, `Alt+[` / `Alt+]` jump history, and ghost line numbers (`Ctrl+L` / `Lines`).
+- **ANSI syntax highlighting**: built-in, zero-dependency highlighting for Zig, Rust, C/C++, Python, Shell/`PKGBUILD`, Go, JS/TS, JSON, TOML/INI, YAML, Markdown, Makefile, Nix, SQL, and Diff (`Alt+S` to toggle). Uses standard terminal ANSI colors and windows long/minified lines so rendering stays fast.
+- **Built-in Diff, Watch & Unix integration**:
+  - `Diff` / `Alt+V`: pure-Zig unified diff against disk in `+Diff` (zero external commands)
+  - `Watch <cmd>`: re-run `<cmd>` into `+Output` automatically on every Save
+  - `| cmd` / `Ctrl+P` (pipe & replace), `< cmd` (insert output), `> cmd` (send to stdin → `+Output`)
+  - `LMB + RMB` (**Save**), `LMB + MMB` (**Cut**), `RMB + MMB` (**Paste**), `Right Click` (**Open**), `Middle Click` (**Run**)
   - `cmd | plain`: read from `stdin` into `+stdin` while attaching TUI input to `/dev/tty`
+- **Live-reloading config**: `~/.config/plain/config` (`line_numbers`, `syntax`, `auto_pairs`, `tab_width`, `scroll_lines`), watched via `inotify` on Linux.
 - **System clipboard**: OSC 52 plus automatic integration with `pbcopy`/`pbpaste` (macOS), `wl-copy`/`wl-paste` (Wayland), and `xclip`/`xsel` (X11).
 - **Atomic saves & crash recovery**: atomic temp-file + `fsync` + `rename` saves preserving file permissions and symlinks, external modification guard + `Alt+R` reload, and periodic crash-recovery drafts in `$XDG_STATE_HOME/plain/recovery` (with `SIGTERM`/`SIGHUP` flush).
 - **Layout-independent shortcuts**: works under non-Latin keyboard layouts and Caps Lock.
