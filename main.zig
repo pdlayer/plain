@@ -2,7 +2,7 @@ const std = @import("std");
 const posix = std.posix;
 const editor_mod = @import("editor.zig");
 
-const version_str = "plain 0.1.0\n";
+const version_str = "plain 0.1.1\n";
 const help_str =
     \\plain — minimal tiling TUI editor (micro-like controls, acme-like layout)
     \\
@@ -37,9 +37,9 @@ const help_str =
     \\  Alt+T           Toggle focus between pane tag and body
     \\
     \\Mouse:
-    \\  LMB + RMB       Save active pane
-    \\  LMB + MMB       Cut selection / line
-    \\  RMB + LMB       Paste at cursor
+    \\  LMB + RMB       Save active pane (either order)
+    \\  LMB + MMB       Cut selection / line (either order)
+    \\  RMB + MMB       Paste at cursor (either order)
     \\  Right Click     Open file/dir under cursor (supports path:line:col)
     \\  Middle Click    Run selected command or word (prefix with '|' to pipe)
     \\

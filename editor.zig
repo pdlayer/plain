@@ -75,8 +75,11 @@ pub const Editor = struct {
     pending_save: bool = false,
     drag: DragMode = .none,
     mouse_left_down: bool = false,
+    mouse_middle_down: bool = false,
     mouse_right_down: bool = false,
     mouse_chord_fired: bool = false,
+    pre_click_anchor: ?usize = null,
+    pre_click_cursor: ?usize = null,
     status_msg: [256]u8 = undefined,
     status_len: usize = 0,
 
@@ -759,6 +762,12 @@ pub const Editor = struct {
                 self.drag = .none;
                 if (me.button == .left) {
                     self.mouse_left_down = false;
+                } else if (me.button == .middle) {
+                    const fire_run = self.mouse_middle_down and !self.mouse_chord_fired;
+                    self.mouse_middle_down = false;
+                    if (fire_run) {
+                        try self.actionRunCommand();
+                    }
                 } else if (me.button == .right) {
                     const fire_open = self.mouse_right_down and !self.mouse_chord_fired;
                     self.mouse_right_down = false;
@@ -766,8 +775,10 @@ pub const Editor = struct {
                         try self.actionOpenUnderCursor();
                     }
                 }
-                if (!self.mouse_left_down and !self.mouse_right_down) {
+                if (!self.mouse_left_down and !self.mouse_middle_down and !self.mouse_right_down) {
                     self.mouse_chord_fired = false;
+                    self.pre_click_anchor = null;
+                    self.pre_click_cursor = null;
                 }
             },
             .drag => {
@@ -783,6 +794,8 @@ pub const Editor = struct {
                         {
                             const pane = self.layout.columns.items[target.col].panes.items[target.pane];
                             self.placeBodyCursorFromMouse(pane, me.x, me.y, true);
+                            self.pre_click_anchor = null;
+                            self.pre_click_cursor = null;
                         }
                     },
                     .select_tag => |target| {
@@ -796,33 +809,42 @@ pub const Editor = struct {
                 }
             },
             .press => {
-                // Mouse chords:
+                if (me.button == .left) self.mouse_left_down = true;
+                if (me.button == .middle) self.mouse_middle_down = true;
+                if (me.button == .right) self.mouse_right_down = true;
+
+                // Order-independent mouse chords:
                 //   LMB + RMB -> Save
                 //   LMB + MMB -> Cut
-                //   RMB + LMB -> Paste
-                if (me.button == .right and self.mouse_left_down) {
-                    self.mouse_right_down = true;
+                //   RMB + MMB -> Paste
+                if (self.mouse_left_down and self.mouse_right_down) {
                     self.mouse_chord_fired = true;
                     self.drag = .none;
                     try self.actionSaveActive();
                     return;
                 }
-                if (me.button == .middle and self.mouse_left_down) {
+                if (self.mouse_left_down and self.mouse_middle_down) {
                     self.mouse_chord_fired = true;
                     self.drag = .none;
+                    if (self.focusedBuffer()) |b| {
+                        if (b.selectionRange() == null) {
+                            if (self.pre_click_anchor) |a| {
+                                if (self.pre_click_cursor) |c| {
+                                    b.anchor = @min(a, b.data.items.len);
+                                    b.cursor = @min(c, b.data.items.len);
+                                }
+                            }
+                        }
+                    }
                     try self.actionCut();
                     return;
                 }
-                if (me.button == .left and self.mouse_right_down) {
-                    self.mouse_left_down = true;
+                if (self.mouse_right_down and self.mouse_middle_down) {
                     self.mouse_chord_fired = true;
                     self.drag = .none;
                     try self.actionPaste();
                     return;
                 }
-
-                if (me.button == .left) self.mouse_left_down = true;
-                if (me.button == .right) self.mouse_right_down = true;
 
                 // Global bar on row 0
                 if (me.y == 0 and me.button == .left) {
@@ -853,11 +875,7 @@ pub const Editor = struct {
                         self.focus = .tag;
                         self.placeTagCursorFromMouse(pane, me.x, me.mods.shift);
                         self.drag = .{ .select_tag = .{ .col = hit.col, .pane = hit.pane } };
-                    } else if (me.button == .middle) {
-                        self.focus = .tag;
-                        self.placeTagCursorFromMouse(pane, me.x, false);
-                        try self.actionRunCommand();
-                    } else if (me.button == .right) {
+                    } else if (me.button == .middle or me.button == .right) {
                         self.focus = .tag;
                         self.placeTagCursorFromMouse(pane, me.x, false);
                     }
@@ -867,6 +885,13 @@ pub const Editor = struct {
                 // Body click
                 self.focus = .body;
                 if (me.button == .left) {
+                    if (pane.body.selectionRange() != null) {
+                        self.pre_click_anchor = pane.body.anchor;
+                        self.pre_click_cursor = pane.body.cursor;
+                    } else {
+                        self.pre_click_anchor = null;
+                        self.pre_click_cursor = null;
+                    }
                     if (me.mods.ctrl) {
                         self.placeBodyCursorFromMouse(pane, me.x, me.y, false);
                         try self.actionOpenUnderCursor();
@@ -874,12 +899,7 @@ pub const Editor = struct {
                         self.placeBodyCursorFromMouse(pane, me.x, me.y, me.mods.shift);
                         self.drag = .{ .select_body = .{ .col = hit.col, .pane = hit.pane } };
                     }
-                } else if (me.button == .middle) {
-                    if (pane.body.selectionRange() == null) {
-                        self.placeBodyCursorFromMouse(pane, me.x, me.y, false);
-                    }
-                    try self.actionRunCommand();
-                } else if (me.button == .right) {
+                } else if (me.button == .middle or me.button == .right) {
                     if (pane.body.selectionRange() == null) {
                         self.placeBodyCursorFromMouse(pane, me.x, me.y, false);
                     }
