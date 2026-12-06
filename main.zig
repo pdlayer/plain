@@ -2,7 +2,7 @@ const std = @import("std");
 const posix = std.posix;
 const editor_mod = @import("editor.zig");
 
-const version_str = "plain 0.3.1\n";
+const version_str = "plain 0.4.0\n";
 const help_str =
     \\plain — minimal tiling TUI editor (micro-like controls, acme-like layout)
     \\
@@ -15,13 +15,18 @@ const help_str =
     \\  Ctrl+C/X/V      Copy / Cut / Paste (system clipboard + OSC 52)
     \\  Ctrl+Z/Y        Undo / Redo (grouped by word/action)
     \\  Ctrl+F          Find in active pane (highlights all matches)
+    \\  Alt+F           Search word under cursor without opening Find bar
+    \\  F3 / Shift+F3   Next / previous match (also Alt+N / Alt+P)
     \\  Ctrl+H / Alt+H  Find & Replace (Tab: switch, Enter: next, Ctrl+A: all)
     \\  Ctrl+G          Go to line[:col]
+    \\  Ctrl+/          Toggle line/block comment
+    \\  Alt+= / Alt+-   Increment / decrement number under cursor
+    \\  Alt+D           Zerox: clone active pane (or run 'Zerox' in tag)
     \\  Ctrl+P          Pipe selection (or whole buffer) through shell command
     \\  Ctrl+Backspace  Delete word backward (also Alt+Backspace)
     \\  Ctrl+D          Duplicate line or selection
     \\  Ctrl+K          Delete current line(s)
-    \\  Tab / Shift+Tab Indent / outdent line or selected block
+    \\  Tab / Shift+Tab Indent / outdent (in tag: Tab completes file paths)
     \\  Ctrl+A          Select all
     \\  Ctrl+N          New pane in current column
     \\  Ctrl+W          Close active pane (press twice if unsaved)

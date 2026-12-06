@@ -1,5 +1,6 @@
 const std = @import("std");
 const screen_mod = @import("screen.zig");
+const syntax = @import("syntax.zig");
 
 extern "c" fn realpath(path: [*:0]const u8, resolved_path: [*]u8) ?[*:0]u8;
 extern "c" fn fsync(fd: c_int) c_int;
@@ -58,6 +59,8 @@ pub const Buffer = struct {
     redo_stack: std.ArrayList(EditOp) = .empty,
     saved_undo_depth: ?usize = 0,
     is_dir: bool = false,
+    use_tabs: bool = false,
+    indent_width: u8 = 4,
     disk_mtime: ?Mtime = null,
     edit_seq: u64 = 0,
     next_group_id: u32 = 1,
@@ -425,6 +428,49 @@ pub const Buffer = struct {
         self.desired_col = null;
     }
 
+    pub fn detectIndent(self: *Buffer, lang: syntax.Language) void {
+        if (syntax.prefersTabs(lang)) {
+            self.use_tabs = true;
+            self.indent_width = 4;
+            return;
+        }
+        const max_lines = @min(self.lineCount(), 200);
+        var li: usize = 0;
+        while (li < max_lines) : (li += 1) {
+            const line = self.lineSlice(li);
+            if (line.len == 0) continue;
+            if (line[0] == '\t') {
+                self.use_tabs = true;
+                self.indent_width = 4;
+                return;
+            }
+            if (line[0] == ' ') {
+                var spaces: usize = 0;
+                while (spaces < line.len and line[spaces] == ' ') : (spaces += 1) {}
+                // Ignore blank lines or comment-only continuation lines like " * ..."
+                if (spaces < line.len and line[spaces] != '*') {
+                    if (spaces == 2) {
+                        self.use_tabs = false;
+                        self.indent_width = 2;
+                        return;
+                    }
+                    if (spaces >= 4) {
+                        self.use_tabs = false;
+                        self.indent_width = 4;
+                        return;
+                    }
+                }
+            }
+        }
+        self.use_tabs = false;
+        self.indent_width = 4;
+    }
+
+    fn indentUnit(self: *const Buffer) []const u8 {
+        if (self.use_tabs) return "\t";
+        return if (self.indent_width == 2) "  " else "    ";
+    }
+
     pub fn insertTab(self: *Buffer) !void {
         if (self.selectionRange()) |r| {
             const start_pos = self.offsetToPos(r.start);
@@ -434,7 +480,7 @@ pub const Buffer = struct {
                 return;
             }
         }
-        try self.insertText("    ");
+        try self.insertText(self.indentUnit());
     }
 
     pub fn outdent(self: *Buffer) !void {
@@ -455,22 +501,23 @@ pub const Buffer = struct {
         const had_sel = self.selectionRange() != null;
         const orig_start_line = first_line;
         const orig_end_line = @min(last_line, self.lineCount() - 1);
+        const unit = self.indentUnit();
+        const max_spaces: usize = self.indent_width;
 
-        // Process from bottom to top so earlier line offsets remain valid
         var line = orig_end_line;
         while (true) {
             const lr = self.lineRange(line);
             if (add) {
-                try self.applyInsertRaw(lr.start, "    ");
-                try self.recordOp(.insert, lr.start, "    ", self.cursor, lr.start + 4, false);
-                if (self.cursor >= lr.start) self.cursor += 4;
+                try self.applyInsertRaw(lr.start, unit);
+                try self.recordOp(.insert, lr.start, unit, self.cursor, lr.start + unit.len, false);
+                if (self.cursor >= lr.start) self.cursor += unit.len;
             } else {
                 const slice = self.data.items[lr.start..lr.end];
                 var remove: usize = 0;
                 if (slice.len > 0 and slice[0] == '\t') {
                     remove = 1;
                 } else {
-                    while (remove < 4 and remove < slice.len and slice[remove] == ' ') : (remove += 1) {}
+                    while (remove < max_spaces and remove < slice.len and slice[remove] == ' ') : (remove += 1) {}
                 }
                 if (remove > 0) {
                     const before = self.cursor;
@@ -494,6 +541,163 @@ pub const Buffer = struct {
             self.anchor = null;
         }
         self.desired_col = null;
+    }
+
+    pub fn toggleCommentLines(self: *Buffer, prefix: []const u8) !bool {
+        if (prefix.len == 0) return false;
+        const LineSpan = struct { first: usize, last: usize };
+        const had_sel = self.selectionRange() != null;
+        const span: LineSpan = if (self.selectionRange()) |r|
+            .{ .first = self.offsetToPos(r.start).line, .last = self.offsetToPos(r.end).line }
+        else blk: {
+            const l = self.offsetToPos(self.cursor).line;
+            break :blk .{ .first = l, .last = l };
+        };
+
+        var all_commented = true;
+        var any_non_empty = false;
+        var min_indent: usize = std.math.maxInt(usize);
+        var li = span.first;
+        while (li <= span.last and li < self.lineCount()) : (li += 1) {
+            const line = self.lineSlice(li);
+            var ind: usize = 0;
+            while (ind < line.len and (line[ind] == ' ' or line[ind] == '\t')) : (ind += 1) {}
+            if (ind == line.len) continue;
+            any_non_empty = true;
+            min_indent = @min(min_indent, ind);
+            if (!std.mem.startsWith(u8, line[ind..], prefix)) {
+                all_commented = false;
+            }
+        }
+        if (!any_non_empty) return false;
+
+        self.beginGroup();
+        defer self.endGroup();
+
+        var with_space_buf: [16]u8 = undefined;
+        const insert_str = std.fmt.bufPrint(&with_space_buf, "{s} ", .{prefix}) catch prefix;
+
+        var line = @min(span.last, self.lineCount() - 1);
+        while (true) {
+            const lr = self.lineRange(line);
+            const slice = self.data.items[lr.start..lr.end];
+            var ind: usize = 0;
+            while (ind < slice.len and (slice[ind] == ' ' or slice[ind] == '\t')) : (ind += 1) {}
+            if (ind < slice.len) {
+                if (all_commented) {
+                    const pos = lr.start + ind;
+                    var rem_len = prefix.len;
+                    if (ind + rem_len < slice.len and slice[ind + rem_len] == ' ') rem_len += 1;
+                    const before = self.cursor;
+                    try self.recordOp(.delete, pos, self.data.items[pos .. pos + rem_len], before, pos, false);
+                    try self.applyDeleteRaw(pos, pos + rem_len);
+                    if (self.cursor >= pos + rem_len) {
+                        self.cursor -= rem_len;
+                    } else if (self.cursor > pos) {
+                        self.cursor = pos;
+                    }
+                } else {
+                    const pos = lr.start + @min(min_indent, slice.len);
+                    try self.applyInsertRaw(pos, insert_str);
+                    try self.recordOp(.insert, pos, insert_str, self.cursor, pos + insert_str.len, false);
+                    if (self.cursor >= pos) self.cursor += insert_str.len;
+                }
+            }
+            if (line == span.first) break;
+            line -= 1;
+        }
+
+        if (had_sel) {
+            self.anchor = self.lineRange(span.first).start;
+            self.cursor = self.lineRange(@min(span.last, self.lineCount() - 1)).end;
+        } else {
+            self.anchor = null;
+        }
+        self.desired_col = null;
+        return true;
+    }
+
+    /// Increments or decrements a decimal (possibly negative) or 0x hex integer under or adjacent to the cursor.
+    pub fn incrementNumberAtCursor(self: *Buffer, delta: i64) !bool {
+        const bytes = self.data.items;
+        if (bytes.len == 0) return false;
+        const pos = self.offsetToPos(self.cursor);
+        const lr = self.lineRange(pos.line);
+        const line = bytes[lr.start..lr.end];
+        if (line.len == 0) return false;
+
+        var rel = self.cursor - lr.start;
+        if (rel >= line.len) rel = line.len - 1;
+        if (!std.ascii.isAlphanumeric(line[rel]) and line[rel] != '-') {
+            if (rel > 0 and std.ascii.isAlphanumeric(line[rel - 1])) {
+                rel -= 1;
+            } else {
+                return false;
+            }
+        }
+
+        // Expand around `rel` to capture optional 0x hex or signed decimal
+        var start = rel;
+        var end = rel + 1;
+        while (start > 0 and (std.ascii.isHex(line[start - 1]) or line[start - 1] == 'x' or line[start - 1] == 'X')) : (start -= 1) {}
+        while (end < line.len and (std.ascii.isHex(line[end]) or line[end] == 'x' or line[end] == 'X')) : (end += 1) {}
+
+        var is_hex = false;
+        var is_upper_hex = false;
+        var num_start = start;
+        var num_end = end;
+
+        if (num_end - num_start >= 3 and line[num_start] == '0' and (line[num_start + 1] == 'x' or line[num_start + 1] == 'X')) {
+            is_hex = true;
+            is_upper_hex = line[num_start + 1] == 'X';
+            for (line[num_start + 2 .. num_end]) |c| {
+                if (c >= 'A' and c <= 'F') is_upper_hex = true;
+            }
+        } else {
+            // Re-scan strictly decimal digits around rel
+            var d_start = rel;
+            if (!std.ascii.isDigit(line[d_start])) {
+                if (d_start + 1 < line.len and line[d_start] == '-' and std.ascii.isDigit(line[d_start + 1])) {
+                    d_start += 1;
+                } else {
+                    return false;
+                }
+            }
+            var d_end = d_start + 1;
+            while (d_start > 0 and std.ascii.isDigit(line[d_start - 1])) : (d_start -= 1) {}
+            while (d_end < line.len and std.ascii.isDigit(line[d_end])) : (d_end += 1) {}
+            if (d_start > 0 and line[d_start - 1] == '-') {
+                // Treat '-' as sign only if not preceded by identifier/digit/closing paren
+                const is_sign = if (d_start == 1)
+                    true
+                else
+                    !isWordByte(line[d_start - 2]) and line[d_start - 2] != ')' and line[d_start - 2] != ']';
+                if (is_sign) d_start -= 1;
+            }
+            num_start = d_start;
+            num_end = d_end;
+        }
+
+        const token = line[num_start..num_end];
+        var out_buf: [64]u8 = undefined;
+        const formatted: []const u8 = if (is_hex) blk: {
+            const val = std.fmt.parseInt(u64, token[2..], 16) catch return false;
+            const new_val: u64 = if (delta >= 0)
+                val +% @as(u64, @intCast(delta))
+            else
+                val -| @as(u64, @intCast(-delta));
+            break :blk if (is_upper_hex)
+                std.fmt.bufPrint(&out_buf, "0x{X}", .{new_val}) catch return false
+            else
+                std.fmt.bufPrint(&out_buf, "0x{x}", .{new_val}) catch return false;
+        } else blk: {
+            const val = std.fmt.parseInt(i64, token, 10) catch return false;
+            const new_val = val +% delta;
+            break :blk std.fmt.bufPrint(&out_buf, "{d}", .{new_val}) catch return false;
+        };
+
+        try self.replaceRange(lr.start + num_start, lr.start + num_end, formatted);
+        return true;
     }
 
     pub fn duplicateLineOrSelection(self: *Buffer) !void {
@@ -960,6 +1164,27 @@ pub const Buffer = struct {
         self.updateAnchorForMove(extend);
         self.cursor = self.posToOffset(line, col);
         self.desired_col = null;
+    }
+
+    pub fn wordAtCursor(self: *const Buffer) []const u8 {
+        if (self.selectionRange()) |r| {
+            return self.data.items[r.start..r.end];
+        }
+        const bytes = self.data.items;
+        if (bytes.len == 0) return "";
+        var pos = @min(self.cursor, bytes.len - 1);
+        if (!isWordByte(bytes[pos])) {
+            if (pos > 0 and isWordByte(bytes[pos - 1])) {
+                pos -= 1;
+            } else {
+                return "";
+            }
+        }
+        var start = pos;
+        var end = pos + 1;
+        while (start > 0 and isWordByte(bytes[start - 1])) : (start -= 1) {}
+        while (end < bytes.len and isWordByte(bytes[end])) : (end += 1) {}
+        return bytes[start..end];
     }
 
     pub fn tokenAtCursor(self: *const Buffer) []const u8 {
@@ -1460,4 +1685,46 @@ test "buffer auto-closing pairs and deleteWordBackward" {
     try std.testing.expectEqualStrings("hello_world", b.selectedText());
     b.selectLineAtCursor();
     try std.testing.expectEqualStrings("hello_world second", b.selectedText());
+}
+
+test "buffer indent detection, toggleCommentLines, and incrementNumberAtCursor" {
+    var b = try Buffer.init(std.testing.allocator);
+    defer b.deinit();
+
+    // Makefile always uses tabs
+    try b.setTextRaw("all:\n\techo hi");
+    b.detectIndent(.makefile);
+    try std.testing.expect(b.use_tabs);
+    b.cursor = 5;
+    try b.insertTab();
+    try std.testing.expectEqualStrings("all:\n\t\techo hi", b.data.items);
+
+    // 2-space indent auto-detection
+    try b.setTextRaw("fn a() {\n  return 1;\n}");
+    b.detectIndent(.js);
+    try std.testing.expect(!b.use_tabs);
+    try std.testing.expectEqual(@as(u8, 2), b.indent_width);
+
+    // Comment & uncomment block
+    try b.setTextRaw("    one\n    two");
+    b.anchor = 0;
+    b.cursor = b.data.items.len;
+    try std.testing.expect(try b.toggleCommentLines("//"));
+    try std.testing.expectEqualStrings("    // one\n    // two", b.data.items);
+    try std.testing.expect(try b.toggleCommentLines("//"));
+    try std.testing.expectEqualStrings("    one\n    two", b.data.items);
+
+    // Increment / decrement decimal, negative, and hex
+    try b.setTextRaw("x = 41; y = -1; z = 0x1f;");
+    b.cursor = 4;
+    try std.testing.expect(try b.incrementNumberAtCursor(1));
+    try std.testing.expectEqualStrings("x = 42; y = -1; z = 0x1f;", b.data.items);
+
+    b.cursor = 13;
+    try std.testing.expect(try b.incrementNumberAtCursor(-1));
+    try std.testing.expectEqualStrings("x = 42; y = -2; z = 0x1f;", b.data.items);
+
+    b.cursor = 21;
+    try std.testing.expect(try b.incrementNumberAtCursor(1));
+    try std.testing.expectEqualStrings("x = 42; y = -2; z = 0x20;", b.data.items);
 }

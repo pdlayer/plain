@@ -193,6 +193,7 @@ pub const Editor = struct {
             return;
         };
         if (pane.body.is_dir) return;
+        pane.body.detectIndent(syntax.detectLanguage(path));
         if (recovery.readRecovery(self.allocator, self.io, path)) |rec_val| {
             var rec = rec_val;
             defer rec.deinit(self.allocator);
@@ -627,6 +628,11 @@ pub const Editor = struct {
                         try self.actionOpenUnderCursor();
                         return;
                     },
+                    '/' => {
+                        self.warn_exit = false;
+                        try self.actionToggleComment();
+                        return;
+                    },
                     else => {},
                 },
                 .left => {
@@ -755,6 +761,36 @@ pub const Editor = struct {
                     return;
                 },
                 .char => |cp| switch (cp) {
+                    'd' => {
+                        self.warn_exit = false;
+                        try self.actionZerox();
+                        return;
+                    },
+                    'f' => {
+                        self.warn_exit = false;
+                        try self.actionSearchWordUnderCursor();
+                        return;
+                    },
+                    'n' => {
+                        self.warn_exit = false;
+                        try self.actionFindNextQuick();
+                        return;
+                    },
+                    'p' => {
+                        self.warn_exit = false;
+                        try self.actionFindPrevQuick();
+                        return;
+                    },
+                    '=', '+' => {
+                        self.warn_exit = false;
+                        try self.actionIncrementNumber(1);
+                        return;
+                    },
+                    '-' => {
+                        self.warn_exit = false;
+                        try self.actionIncrementNumber(-1);
+                        return;
+                    },
                     'h' => {
                         self.warn_exit = false;
                         self.focus = .replace_find;
@@ -837,6 +873,8 @@ pub const Editor = struct {
                         try buf.insertTab();
                     }
                     pane.warn_unsaved = false;
+                } else if (self.focus == .tag) {
+                    try self.completeTagPath();
                 } else {
                     self.focus = .body;
                 }
@@ -877,7 +915,16 @@ pub const Editor = struct {
                     }
                 }
             },
-            .f => {},
+            .f => |num| {
+                if (num == 3) {
+                    if (ke.mods.shift) {
+                        try self.actionFindPrevQuick();
+                    } else {
+                        try self.actionFindNextQuick();
+                    }
+                    return;
+                }
+            },
         }
 
         if (self.focus == .body) {
@@ -1216,6 +1263,7 @@ pub const Editor = struct {
             return;
         };
         self.removePaneRecovery(pane);
+        pane.body.detectIndent(syntax.detectLanguage(path));
         self.pending_save = false;
         pane.warn_unsaved = false;
         pane.warn_external = false;
@@ -1278,6 +1326,192 @@ pub const Editor = struct {
         } else {
             self.setStatusFmt("Saved {d} file(s)", .{saved});
         }
+    }
+
+    fn actionToggleComment(self: *Editor) !void {
+        if (self.focus != .body) return;
+        const pane = self.layout.activePane() orelse return;
+        const lang = syntax.detectLanguage(pane.filePath());
+        const prefix = syntax.lineCommentPrefix(lang) orelse {
+            self.setStatus("No comment syntax for this file type");
+            return;
+        };
+        if (try pane.body.toggleCommentLines(prefix)) {
+            pane.warn_unsaved = false;
+            pane.ensureCursorVisible(self.show_lines);
+        }
+    }
+
+    fn actionSearchWordUnderCursor(self: *Editor) !void {
+        const pane = self.layout.activePane() orelse return;
+        const word = pane.body.wordAtCursor();
+        if (word.len == 0) {
+            self.setStatus("No word under cursor");
+            return;
+        }
+        try self.search_buf.setTextRaw(word);
+        if (pane.body.findNext(self.search_buf.data.items)) {
+            pane.ensureCursorVisible(self.show_lines);
+            self.setStatusFmt("Search: {s}", .{word});
+        } else {
+            self.setStatusFmt("No match: {s}", .{word});
+        }
+    }
+
+    fn actionFindNextQuick(self: *Editor) !void {
+        const pane = self.layout.activePane() orelse return;
+        if (self.search_buf.data.items.len == 0) {
+            try self.actionSearchWordUnderCursor();
+            return;
+        }
+        if (pane.body.findNext(self.search_buf.data.items)) {
+            pane.ensureCursorVisible(self.show_lines);
+            self.setStatusFmt("Next: {s}", .{self.search_buf.data.items});
+        } else {
+            self.setStatusFmt("No match: {s}", .{self.search_buf.data.items});
+        }
+    }
+
+    fn actionFindPrevQuick(self: *Editor) !void {
+        const pane = self.layout.activePane() orelse return;
+        if (self.search_buf.data.items.len == 0) {
+            const word = pane.body.wordAtCursor();
+            if (word.len == 0) {
+                self.setStatus("No search query");
+                return;
+            }
+            try self.search_buf.setTextRaw(word);
+        }
+        if (pane.body.findPrev(self.search_buf.data.items)) {
+            pane.ensureCursorVisible(self.show_lines);
+            self.setStatusFmt("Prev: {s}", .{self.search_buf.data.items});
+        } else {
+            self.setStatusFmt("No match: {s}", .{self.search_buf.data.items});
+        }
+    }
+
+    fn actionIncrementNumber(self: *Editor, delta: i64) !void {
+        if (self.focus != .body) return;
+        const pane = self.layout.activePane() orelse return;
+        if (try pane.body.incrementNumberAtCursor(delta)) {
+            pane.warn_unsaved = false;
+            pane.ensureCursorVisible(self.show_lines);
+        } else {
+            self.setStatus("No number under cursor");
+        }
+    }
+
+    fn actionZerox(self: *Editor) !void {
+        const src = self.layout.activePane() orelse return;
+        const tag_copy = try self.allocator.dupe(u8, src.tag.data.items);
+        defer self.allocator.free(tag_copy);
+        const body_copy = try self.allocator.dupe(u8, src.body.data.items);
+        defer self.allocator.free(body_copy);
+
+        const src_cursor = src.body.cursor;
+        const src_scroll_y = src.scroll_y;
+        const src_scroll_x = src.scroll_x;
+        const src_mtime = src.body.disk_mtime;
+        const src_is_dir = src.body.is_dir;
+        const src_use_tabs = src.body.use_tabs;
+        const src_indent_w = src.body.indent_width;
+        const src_dirty = src.body.isDirty();
+
+        const clone = try self.layout.addPaneToColumn(self.layout.active_col, tag_copy);
+        try clone.body.setTextRaw(body_copy);
+        clone.body.cursor = @min(src_cursor, clone.body.data.items.len);
+        clone.scroll_y = src_scroll_y;
+        clone.scroll_x = src_scroll_x;
+        clone.body.disk_mtime = src_mtime;
+        clone.body.is_dir = src_is_dir;
+        clone.body.use_tabs = src_use_tabs;
+        clone.body.indent_width = src_indent_w;
+        if (src_dirty) clone.body.saved_undo_depth = null;
+
+        self.focus = .body;
+        self.setStatus("Zerox: cloned pane");
+    }
+
+    fn completeTagPath(self: *Editor) !void {
+        const pane = self.layout.activePane() orelse return;
+        const data = pane.tag.data.items;
+        const cursor = @min(pane.tag.cursor, data.len);
+
+        // Find start of whitespace-delimited token before cursor
+        var tok_start = cursor;
+        while (tok_start > 0 and data[tok_start - 1] != ' ' and data[tok_start - 1] != '\t') : (tok_start -= 1) {}
+        const token = data[tok_start..cursor];
+
+        const slash = std.mem.lastIndexOfScalar(u8, token, '/');
+        const dir_part: []const u8 = if (slash) |s| (if (s == 0) "/" else token[0..s]) else ".";
+        const prefix: []const u8 = if (slash) |s| token[s + 1 ..] else token;
+
+        const cwd = std.Io.Dir.cwd();
+        var dir = cwd.openDir(self.io, dir_part, .{ .iterate = true }) catch {
+            self.setStatus("No path matches");
+            return;
+        };
+        defer dir.close(self.io);
+
+        var matches = std.ArrayList([]u8).empty;
+        defer {
+            for (matches.items) |m| self.allocator.free(m);
+            matches.deinit(self.allocator);
+        }
+
+        var it = dir.iterate();
+        while (try it.next(self.io)) |entry| {
+            if (!std.mem.startsWith(u8, entry.name, prefix)) continue;
+            // Skip hidden entries unless user explicitly typed a leading '.'
+            if (prefix.len == 0 and std.mem.startsWith(u8, entry.name, ".")) continue;
+            const suffix: []const u8 = if (entry.kind == .directory) "/" else "";
+            const item = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ entry.name, suffix });
+            try matches.append(self.allocator, item);
+        }
+
+        if (matches.items.len == 0) {
+            self.setStatus("No path matches");
+            return;
+        }
+
+        std.mem.sort([]u8, matches.items, {}, struct {
+            fn lessThan(_: void, a: []u8, b: []u8) bool {
+                return std.mem.order(u8, a, b) == .lt;
+            }
+        }.lessThan);
+
+        if (matches.items.len == 1) {
+            const full = matches.items[0];
+            if (full.len > prefix.len) {
+                try pane.tag.insertText(full[prefix.len..]);
+            }
+            self.setStatusFmt("Completed: {s}", .{full});
+            return;
+        }
+
+        // Longest common prefix across all matches
+        var lcp = matches.items[0];
+        for (matches.items[1..]) |m| {
+            var k: usize = 0;
+            while (k < lcp.len and k < m.len and lcp[k] == m[k]) : (k += 1) {}
+            lcp = lcp[0..k];
+        }
+        if (lcp.len > prefix.len) {
+            try pane.tag.insertText(lcp[prefix.len..]);
+        }
+
+        // Show candidate preview in status bar
+        var preview = std.ArrayList(u8).empty;
+        defer preview.deinit(self.allocator);
+        for (matches.items, 0..) |m, idx| {
+            if (idx > 0) try preview.appendSlice(self.allocator, "  ");
+            if (preview.items.len + m.len > 180) {
+                try preview.appendSlice(self.allocator, "...");
+                break;
+            }
+            try preview.appendSlice(self.allocator, m);
+        }
+        self.setStatus(preview.items);
     }
 
     fn actionCopy(self: *Editor) !void {
@@ -1362,6 +1596,11 @@ pub const Editor = struct {
     fn runCommandIntoOutput(self: *Editor, raw_cmd: []const u8) !void {
         const trimmed = std.mem.trim(u8, raw_cmd, " \t\r\n");
         if (trimmed.len == 0) return;
+
+        if (std.ascii.eqlIgnoreCase(trimmed, "zerox")) {
+            try self.actionZerox();
+            return;
+        }
 
         // Acme-style pipe: leading '|' pipes selection (or entire buffer) through shell command
         if (trimmed[0] == '|') {

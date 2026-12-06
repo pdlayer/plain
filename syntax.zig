@@ -42,6 +42,19 @@ pub const LineState = enum {
 
 pub const max_full_line_bytes: usize = 4096;
 
+pub fn lineCommentPrefix(lang: Language) ?[]const u8 {
+    return switch (lang) {
+        .zig, .rust, .c, .go, .js, .json => "//",
+        .python, .shell, .toml, .yaml, .makefile, .nix => "#",
+        .sql => "--",
+        .markdown, .none => null,
+    };
+}
+
+pub fn prefersTabs(lang: Language) bool {
+    return lang == .makefile or lang == .go;
+}
+
 pub fn styleForToken(tok: Token) Style {
     return switch (tok) {
         .normal => .{},

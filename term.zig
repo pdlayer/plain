@@ -371,6 +371,11 @@ pub const Terminal = struct {
                 self.consume(1);
                 return .{ .key = .{ .key = .backspace, .mods = .{ .ctrl = true } } };
             },
+            0x1f => {
+                // Ctrl+/ (and Ctrl+_) in standard terminals
+                self.consume(1);
+                return .{ .key = .{ .key = .{ .char = '/' }, .mods = .{ .ctrl = true } } };
+            },
             1...7, 11...12, 14...26 => {
                 const ch: u21 = @as(u21, b0 - 1 + 'a');
                 self.consume(1);
@@ -458,6 +463,10 @@ pub const Terminal = struct {
             'D' => .left,
             'H' => .home,
             'F' => .end,
+            'P' => .{ .f = 1 },
+            'Q' => .{ .f = 2 },
+            'R' => .{ .f = 3 },
+            'S' => .{ .f = 4 },
             'Z' => {
                 self.consume(total);
                 return .{ .key = .{ .key = .tab, .mods = .{ .shift = true } } };

@@ -50,14 +50,19 @@ git diff | plain
 | `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | Copy / Cut / Paste |
 | `Ctrl+Z` / `Ctrl+Y` | Undo / Redo |
 | `Ctrl+F` | Find (highlights all matches) |
+| `Alt+F` | Search word under cursor without opening Find bar |
+| `F3` / `Shift+F3` (`Alt+N` / `Alt+P`) | Next / previous match |
 | `Ctrl+H` / `Alt+H` | Find & Replace (`Tab` switch, `Enter` next, `Ctrl+A` all) |
 | `Ctrl+G` | Go to `line[:col]` |
+| `Ctrl+/` | Toggle line/block comment |
+| `Alt+=` / `Alt+-` | Increment / decrement number under cursor (decimal or `0x` hex) |
+| `Alt+D` | Zerox: clone active pane (also `Zerox` command in tag) |
 | `Ctrl+P` | Pipe selection (or buffer) through shell command |
 | `Ctrl+Backspace` / `Alt+Backspace` | Delete word backward |
 | `Ctrl+D` | Duplicate line or selection |
 | `Ctrl+K` | Delete current line(s) |
 | `Ctrl+Up/Down` (`Alt+Shift+Up/Down`) | Move current line(s) up / down |
-| `Tab` / `Shift+Tab` | Indent / outdent line or selected block |
+| `Tab` / `Shift+Tab` | Indent / outdent (auto-detects tabs/spaces per file; in tag: `Tab` completes paths) |
 | `Ctrl+A` | Select all |
 | `Ctrl+N` | New pane in current column |
 | `Ctrl+W` | Close active pane (press twice if unsaved) |
