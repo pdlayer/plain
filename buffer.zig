@@ -345,6 +345,68 @@ pub const Buffer = struct {
         self.desired_col = null;
     }
 
+    /// Inserts a codepoint with auto-closing pairs for (), [], {}, "", ''.
+    /// - With a selection: wraps the selection in the pair.
+    /// - Overtyping a closing bracket/quote directly ahead skips over it.
+    /// - Otherwise inserts the pair and places the cursor inside.
+    pub fn insertCodepointAutoPair(self: *Buffer, cp: u21) !void {
+        const pair: ?struct { open: u8, close: u8 } = switch (cp) {
+            '(' => .{ .open = '(', .close = ')' },
+            '[' => .{ .open = '[', .close = ']' },
+            '{' => .{ .open = '{', .close = '}' },
+            '"' => .{ .open = '"', .close = '"' },
+            '\'' => .{ .open = '\'', .close = '\'' },
+            else => null,
+        };
+
+        // Wrap selection if user typed an opening delimiter
+        if (pair) |p| {
+            if (self.selectionRange()) |r| {
+                const selected = try self.allocator.dupe(u8, self.data.items[r.start..r.end]);
+                defer self.allocator.free(selected);
+                var wrapped = try self.allocator.alloc(u8, selected.len + 2);
+                defer self.allocator.free(wrapped);
+                wrapped[0] = p.open;
+                @memcpy(wrapped[1 .. 1 + selected.len], selected);
+                wrapped[1 + selected.len] = p.close;
+
+                try self.replaceRange(r.start, r.end, wrapped);
+                self.anchor = r.start + 1;
+                self.cursor = r.start + 1 + selected.len;
+                return;
+            }
+        }
+
+        // Overtype closing bracket or matching quote if cursor is already right before it
+        if (self.selectionRange() == null and self.cursor < self.data.items.len) {
+            const next_ch = self.data.items[self.cursor];
+            if ((cp == ')' or cp == ']' or cp == '}' or cp == '"' or cp == '\'') and next_ch == @as(u8, @intCast(cp))) {
+                self.cursor += 1;
+                self.desired_col = null;
+                self.undo_break = true;
+                return;
+            }
+        }
+
+        if (pair) |p| {
+            // Avoid auto-pairing quotes right after an alphanumeric (e.g. don't)
+            if (p.open == p.close and self.cursor > 0 and isWordByte(self.data.items[self.cursor - 1])) {
+                try self.insertCodepoint(cp);
+                return;
+            }
+            const before = self.cursor;
+            const both = [_]u8{ p.open, p.close };
+            try self.applyInsertRaw(before, &both);
+            try self.recordOp(.insert, before, &both, before, before + 1, false);
+            self.cursor = before + 1;
+            self.anchor = null;
+            self.desired_col = null;
+            return;
+        }
+
+        try self.insertCodepoint(cp);
+    }
+
     pub fn replaceRange(self: *Buffer, start: usize, end: usize, replacement: []const u8) !void {
         self.beginGroup();
         defer self.endGroup();
@@ -646,12 +708,54 @@ pub const Buffer = struct {
     pub fn backspace(self: *Buffer) !void {
         if (try self.deleteSelection()) return;
         if (self.cursor == 0) return;
+        // If cursor is inside an empty pair (e.g. (|), [|], {|}, "|", '|'), delete both
+        if (self.cursor < self.data.items.len and isEmptyPair(self.data.items[self.cursor - 1], self.data.items[self.cursor])) {
+            const start = self.cursor - 1;
+            const end = self.cursor + 1;
+            const before = self.cursor;
+            try self.recordOp(.delete, start, self.data.items[start..end], before, start, false);
+            try self.applyDeleteRaw(start, end);
+            self.cursor = start;
+            self.desired_col = null;
+            return;
+        }
         const prev = prevUtf8Boundary(self.data.items, self.cursor);
         const before = self.cursor;
         const mergeable = (before - prev <= 4 and self.data.items[prev] != '\n');
         try self.recordOp(.delete, prev, self.data.items[prev..before], before, prev, mergeable);
         try self.applyDeleteRaw(prev, before);
         self.cursor = prev;
+        self.desired_col = null;
+    }
+
+    pub fn deleteWordBackward(self: *Buffer) !void {
+        if (try self.deleteSelection()) return;
+        if (self.cursor == 0) return;
+
+        const before = self.cursor;
+        var start = before;
+        // If immediately after a newline, just delete that newline
+        if (self.data.items[start - 1] == '\n') {
+            start -= 1;
+        } else {
+            // Skip horizontal whitespace first
+            while (start > 0 and (self.data.items[start - 1] == ' ' or self.data.items[start - 1] == '\t')) : (start -= 1) {}
+            if (start > 0 and self.data.items[start - 1] != '\n') {
+                if (isWordByte(self.data.items[start - 1])) {
+                    while (start > 0 and isWordByte(self.data.items[start - 1])) : (start -= 1) {}
+                } else {
+                    while (start > 0 and !isWordByte(self.data.items[start - 1]) and
+                        self.data.items[start - 1] != ' ' and
+                        self.data.items[start - 1] != '\t' and
+                        self.data.items[start - 1] != '\n') : (start -= 1)
+                    {}
+                }
+            }
+        }
+        if (start == before) return;
+        try self.recordOp(.delete, start, self.data.items[start..before], before, start, false);
+        try self.applyDeleteRaw(start, before);
+        self.cursor = start;
         self.desired_col = null;
     }
 
@@ -816,6 +920,39 @@ pub const Buffer = struct {
         self.undo_break = true;
         self.anchor = 0;
         self.cursor = self.data.items.len;
+        self.desired_col = null;
+    }
+
+    pub fn selectWordAtCursor(self: *Buffer) void {
+        self.undo_break = true;
+        const bytes = self.data.items;
+        if (bytes.len == 0) return;
+        const pos = @min(self.cursor, bytes.len - 1);
+        var start = pos;
+        var end = pos + 1;
+        if (isWordByte(bytes[pos])) {
+            while (start > 0 and isWordByte(bytes[start - 1])) : (start -= 1) {}
+            while (end < bytes.len and isWordByte(bytes[end])) : (end += 1) {}
+        } else if (bytes[pos] == ' ' or bytes[pos] == '\t') {
+            while (start > 0 and (bytes[start - 1] == ' ' or bytes[start - 1] == '\t')) : (start -= 1) {}
+            while (end < bytes.len and (bytes[end] == ' ' or bytes[end] == '\t')) : (end += 1) {}
+        } else {
+            // Single UTF-8 punctuation character
+            start = pos;
+            while (start > 0 and (bytes[start] & 0b1100_0000) == 0b1000_0000) : (start -= 1) {}
+            end = nextUtf8Boundary(bytes, start);
+        }
+        self.anchor = start;
+        self.cursor = end;
+        self.desired_col = null;
+    }
+
+    pub fn selectLineAtCursor(self: *Buffer) void {
+        self.undo_break = true;
+        const pos = self.offsetToPos(self.cursor);
+        const lr = self.lineRange(pos.line);
+        self.anchor = lr.start;
+        self.cursor = lr.end;
         self.desired_col = null;
     }
 
@@ -1114,6 +1251,14 @@ fn queryFileMtime(io: std.Io, path: []const u8) ?Mtime {
     return .{ .nanoseconds = st.mtime.nanoseconds };
 }
 
+fn isEmptyPair(open: u8, close: u8) bool {
+    return (open == '(' and close == ')') or
+        (open == '[' and close == ']') or
+        (open == '{' and close == '}') or
+        (open == '"' and close == '"') or
+        (open == '\'' and close == '\'');
+}
+
 fn isBracket(ch: u8) bool {
     return switch (ch) {
         '(', ')', '[', ']', '{', '}' => true,
@@ -1272,4 +1417,47 @@ test "buffer matching brackets, moveLinesUp/Down, and wide char width" {
 
     try std.testing.expectEqual(@as(usize, 4), utf8Count("a中b"));
     try std.testing.expectEqual(@as(usize, 4), utf8ColToByte("a中b", 3));
+}
+
+test "buffer auto-closing pairs and deleteWordBackward" {
+    var b = try Buffer.init(std.testing.allocator);
+    defer b.deinit();
+
+    try b.insertCodepointAutoPair('(');
+    try std.testing.expectEqualStrings("()", b.data.items);
+    try std.testing.expectEqual(@as(usize, 1), b.cursor);
+
+    // Backspace inside empty pair deletes both
+    try b.backspace();
+    try std.testing.expectEqualStrings("", b.data.items);
+
+    // Wrap selection with brackets
+    try b.setTextRaw("hello");
+    b.anchor = 0;
+    b.cursor = 5;
+    try b.insertCodepointAutoPair('[');
+    try std.testing.expectEqualStrings("[hello]", b.data.items);
+
+    // Overtype closing bracket
+    b.anchor = null;
+    b.cursor = 6; // right before ']'
+    try b.insertCodepointAutoPair(']');
+    try std.testing.expectEqualStrings("[hello]", b.data.items);
+    try std.testing.expectEqual(@as(usize, 7), b.cursor);
+
+    // Ctrl+Backspace deletes whole word
+    try b.setTextRaw("foo bar   ");
+    b.cursor = b.data.items.len;
+    try b.deleteWordBackward();
+    try std.testing.expectEqualStrings("foo ", b.data.items);
+    try b.deleteWordBackward();
+    try std.testing.expectEqualStrings("", b.data.items);
+
+    // Double / triple click selection helpers
+    try b.setTextRaw("hello_world second\nline two");
+    b.cursor = 4;
+    b.selectWordAtCursor();
+    try std.testing.expectEqualStrings("hello_world", b.selectedText());
+    b.selectLineAtCursor();
+    try std.testing.expectEqualStrings("hello_world second", b.selectedText());
 }

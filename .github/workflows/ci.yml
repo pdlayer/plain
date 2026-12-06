@@ -7,7 +7,7 @@ on:
     branches: [main]
 
 jobs:
-  build-and-test:
+  linux:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -16,13 +16,59 @@ jobs:
         with:
           version: 0.17.1
 
-      - name: Run unit tests
+      - name: Run unit tests (x86_64-linux-musl)
         run: zig build test -Dtarget=x86_64-linux-musl
 
-      - name: Build static ReleaseSmall binary
-        run: zig build -Dtarget=x86_64-linux-musl -Doptimize=ReleaseSmall
+      - name: Build static ReleaseSmall binaries (x86_64 + aarch64)
+        run: |
+          zig build -Dtarget=aarch64-linux-musl -Doptimize=ReleaseSmall
+          zig build -Dtarget=x86_64-linux-musl -Doptimize=ReleaseSmall
 
       - name: Smoke test binary
         run: |
           ./zig-out/bin/plain --version
           ./zig-out/bin/plain --help
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Run unit tests (native macOS)
+        run: zig build test
+
+      - name: Build ReleaseSmall binary
+        run: zig build -Doptimize=ReleaseSmall
+
+      - name: Smoke test binary
+        run: |
+          ./zig-out/bin/plain --version
+          ./zig-out/bin/plain --help
+
+  freebsd:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Cross-build FreeBSD binaries and test runner
+        run: |
+          zig build -Dtarget=aarch64-freebsd -Doptimize=ReleaseSmall
+          zig build -Dtarget=x86_64-freebsd -Doptimize=ReleaseSmall
+          zig test --test-no-exec -target x86_64-freebsd -lc -femit-bin=zig-out/bin/plain-test main.zig
+
+      - name: Run unit tests and smoke test on FreeBSD VM
+        uses: vmactions/freebsd-vm@v1
+        with:
+          usesh: true
+          run: |
+            ./zig-out/bin/plain-test
+            ./zig-out/bin/plain --version
+            ./zig-out/bin/plain --help

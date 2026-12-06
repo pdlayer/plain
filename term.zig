@@ -168,13 +168,13 @@ pub const Terminal = struct {
 
     fn enterUi(self: *Terminal) !void {
         _ = self;
-        // Alternate screen, SGR mouse + drag tracking, bracketed paste
-        try writeStdout("\x1b[?1049h\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[?2004h\x1b[2J\x1b[H");
+        // Alternate screen, SGR mouse + drag tracking, bracketed paste, Kitty keyboard (disambiguate + alternate/base keys)
+        try writeStdout("\x1b[?1049h\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[?2004h\x1b[>5u\x1b[2J\x1b[H");
     }
 
     fn leaveUi(self: *Terminal) void {
         _ = self;
-        writeStdout("\x1b[?2004l\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?25h\x1b[0m\x1b[?1049l") catch {};
+        writeStdout("\x1b[<u\x1b[?2004l\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?25h\x1b[0m\x1b[?1049l") catch {};
     }
 
     pub fn querySize(self: *Terminal) Size {
@@ -329,9 +329,25 @@ pub const Terminal = struct {
                 return .{ .key = .{ .key = .{ .char = ch }, .mods = .{ .alt = true, .ctrl = true } } };
             }
             if (buf[1] >= 0x20 and buf[1] < 0x7f) {
-                const ch: u21 = buf[1];
+                const ch: u21 = normalizeShortcutCp(buf[1]);
                 self.consume(2);
                 return .{ .key = .{ .key = .{ .char = ch }, .mods = .{ .alt = true } } };
+            }
+            // Alt + UTF-8 character (e.g. Alt+Cyrillic in legacy terminals)
+            if (buf[1] >= 0x80) {
+                const seq_len = std.unicode.utf8ByteSequenceLength(buf[1]) catch {
+                    self.consume(1);
+                    return .{ .key = .{ .key = .escape } };
+                };
+                if (buf.len < 1 + seq_len) {
+                    if (!flush_esc) return null;
+                    self.consume(1);
+                    return .{ .key = .{ .key = .escape } };
+                }
+                if (std.unicode.utf8Decode(buf[1 .. 1 + seq_len])) |cp| {
+                    self.consume(1 + seq_len);
+                    return .{ .key = .{ .key = .{ .char = normalizeShortcutCp(cp) }, .mods = .{ .alt = true } } };
+                } else |_| {}
             }
             self.consume(1);
             return .{ .key = .{ .key = .escape } };
@@ -347,9 +363,13 @@ pub const Terminal = struct {
                 self.consume(1);
                 return .{ .key = .{ .key = .tab } };
             },
-            0x7f, 0x08 => {
+            0x7f => {
                 self.consume(1);
                 return .{ .key = .{ .key = .backspace } };
+            },
+            0x08 => {
+                self.consume(1);
+                return .{ .key = .{ .key = .backspace, .mods = .{ .ctrl = true } } };
             },
             1...7, 11...12, 14...26 => {
                 const ch: u21 = @as(u21, b0 - 1 + 'a');
@@ -406,20 +426,29 @@ pub const Terminal = struct {
             return ev orelse .none;
         }
 
-        // Parse semicolon-separated numeric parameters
+        // Parse semicolon-separated parameters, supporting colon-separated Kitty subparameters
+        // e.g. CSI codepoint:shifted:base_layout ; modifiers:event_type u
         var nums: [4]u32 = .{ 0, 0, 0, 0 };
+        var sub0: [3]u32 = .{ 0, 0, 0 };
         var count: usize = 0;
         if (params.len > 0) {
             var it = std.mem.splitScalar(u8, params, ';');
             while (it.next()) |part| {
                 if (count < nums.len) {
-                    nums[count] = std.fmt.parseInt(u32, part, 10) catch 0;
+                    var sub_it = std.mem.splitScalar(u8, part, ':');
+                    const first_sub = sub_it.next() orelse "";
+                    nums[count] = std.fmt.parseInt(u32, first_sub, 10) catch 0;
+                    if (count == 0) {
+                        sub0[0] = nums[0];
+                        if (sub_it.next()) |s1| sub0[1] = std.fmt.parseInt(u32, s1, 10) catch 0;
+                        if (sub_it.next()) |s2| sub0[2] = std.fmt.parseInt(u32, s2, 10) catch 0;
+                    }
                     count += 1;
                 }
             }
         }
 
-        const mod_code: u32 = if (count >= 2) nums[1] else 1;
+        const mod_code: u32 = if (count >= 2 and nums[1] > 0) nums[1] else 1;
         const mods = decodeModifiers(mod_code);
 
         const key: ?Key = switch (final) {
@@ -454,14 +483,29 @@ pub const Terminal = struct {
                 else => null,
             },
             'u' => blk: {
-                // Kitty / CSI u keyboard protocol fallback (e.g. Shift+Enter, Ctrl+Enter)
-                const cp = nums[0];
+                // Kitty / CSI u keyboard protocol
+                const cp = sub0[0];
+                const base_cp = sub0[2];
                 break :blk switch (cp) {
                     13 => .enter,
                     9 => .tab,
                     27 => .escape,
-                    127 => .backspace,
-                    else => if (cp >= 32 and cp <= 0x10FFFF) .{ .char = @intCast(cp) } else null,
+                    8, 127 => .backspace,
+                    else => inner: {
+                        // For Ctrl/Alt shortcuts, prefer base_layout_key (physical key) over active layout
+                        if (mods.ctrl or mods.alt) {
+                            if (base_cp >= 32 and base_cp < 127) {
+                                break :inner .{ .char = normalizeShortcutCp(@intCast(base_cp)) };
+                            }
+                            if (cp >= 32 and cp <= 0x10FFFF) {
+                                break :inner .{ .char = normalizeShortcutCp(@intCast(cp)) };
+                            }
+                        }
+                        if (cp >= 32 and cp <= 0x10FFFF) {
+                            break :inner .{ .char = @intCast(cp) };
+                        }
+                        break :inner null;
+                    },
                 };
             },
             else => null,
@@ -474,6 +518,41 @@ pub const Terminal = struct {
         return .none;
     }
 };
+
+/// Normalizes a shortcut key codepoint to lowercase ASCII physical QWERTY key
+/// so Ctrl/Alt bindings work under Caps Lock and non-Latin layouts (e.g. Russian JCUKEN).
+fn normalizeShortcutCp(cp: u21) u21 {
+    if (cp >= 'A' and cp <= 'Z') return cp + ('a' - 'A');
+    return switch (cp) {
+        'й', 'Й' => 'q',
+        'ц', 'Ц' => 'w',
+        'у', 'У' => 'e',
+        'к', 'К' => 'r',
+        'е', 'Е' => 't',
+        'н', 'Н' => 'y',
+        'г', 'Г' => 'u',
+        'ш', 'Ш' => 'i',
+        'щ', 'Щ' => 'o',
+        'з', 'З' => 'p',
+        'ф', 'Ф' => 'a',
+        'ы', 'Ы' => 's',
+        'в', 'В' => 'd',
+        'а', 'А' => 'f',
+        'п', 'П' => 'g',
+        'р', 'Р' => 'h',
+        'о', 'О' => 'j',
+        'л', 'Л' => 'k',
+        'д', 'Д' => 'l',
+        'я', 'Я' => 'z',
+        'ч', 'Ч' => 'x',
+        'с', 'С' => 'c',
+        'м', 'М' => 'v',
+        'и', 'И' => 'b',
+        'т', 'Т' => 'n',
+        'ь', 'Ь' => 'm',
+        else => cp,
+    };
+}
 
 fn decodeModifiers(code: u32) Modifiers {
     if (code <= 1) return .{};
@@ -564,4 +643,31 @@ test "parseSgrMouse decodes left press, drag, release and scroll" {
 
     const scroll = parseSgrMouse("64;1;1", false).?.mouse;
     try std.testing.expectEqual(MouseKind.scroll_up, scroll.kind);
+}
+
+test "kitty base_layout_key and Cyrillic shortcut normalization" {
+    var t = Terminal{
+        .allocator = std.testing.allocator,
+        .tty_fd = 0,
+        .orig_termios = undefined,
+    };
+    defer t.in_buf.deinit(std.testing.allocator);
+
+    // Kitty CSI u with base_layout_key: Ctrl+Ы (1099::115;5u -> Ctrl+s)
+    try t.in_buf.appendSlice(std.testing.allocator, "\x1b[1099::115;5u");
+    const ev1 = t.tryParseBuffered(false).?.key;
+    try std.testing.expect(ev1.mods.ctrl);
+    try std.testing.expectEqual(Key{ .char = 's' }, ev1.key);
+
+    // Fallback without base_layout_key: Ctrl+с (1089;5u -> Ctrl+c)
+    try t.in_buf.appendSlice(std.testing.allocator, "\x1b[1089;5u");
+    const ev2 = t.tryParseBuffered(false).?.key;
+    try std.testing.expect(ev2.mods.ctrl);
+    try std.testing.expectEqual(Key{ .char = 'c' }, ev2.key);
+
+    // Caps Lock: Ctrl+S (83;5u -> Ctrl+s)
+    try t.in_buf.appendSlice(std.testing.allocator, "\x1b[83;5u");
+    const ev3 = t.tryParseBuffered(false).?.key;
+    try std.testing.expect(ev3.mods.ctrl);
+    try std.testing.expectEqual(Key{ .char = 's' }, ev3.key);
 }

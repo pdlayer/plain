@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const term = @import("term.zig");
 const exec = @import("exec.zig");
 
@@ -21,7 +22,10 @@ pub const Clipboard = struct {
         // 1. Always emit OSC 52 so copy works over SSH and in modern terminals
         try emitOsc52(self.allocator, text);
 
-        // 2. Best-effort sync to Wayland / X11 clipboard utilities
+        // 2. Best-effort sync to macOS / Wayland / X11 clipboard utilities
+        if (comptime builtin.os.tag == .macos) {
+            if (exec.writeStdinToCommand(&.{"pbcopy"}, text)) return;
+        }
         if (std.c.getenv("WAYLAND_DISPLAY") != null) {
             if (exec.writeStdinToCommand(&.{ "wl-copy", "--type", "text/plain;charset=utf-8" }, text)) return;
         }
@@ -32,6 +36,11 @@ pub const Clipboard = struct {
     }
 
     pub fn paste(self: *Clipboard, allocator: std.mem.Allocator) ![]u8 {
+        if (comptime builtin.os.tag == .macos) {
+            if (exec.readStdoutFromCommand(allocator, &.{"pbpaste"}, 1024 * 1024)) |out| {
+                return out;
+            }
+        }
         if (std.c.getenv("WAYLAND_DISPLAY") != null) {
             if (exec.readStdoutFromCommand(allocator, &.{ "wl-paste", "--no-newline" }, 1024 * 1024)) |out| {
                 return out;

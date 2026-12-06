@@ -81,6 +81,10 @@ pub const Editor = struct {
     mouse_chord_fired: bool = false,
     pre_click_anchor: ?usize = null,
     pre_click_cursor: ?usize = null,
+    last_click_ns: i96 = 0,
+    last_click_x: u16 = 0,
+    last_click_y: u16 = 0,
+    click_count: u8 = 0,
     autosave_ticks: u32 = 0,
     status_msg: [256]u8 = undefined,
     status_len: usize = 0,
@@ -399,7 +403,11 @@ pub const Editor = struct {
                 return true;
             },
             .backspace => {
-                try prompt_buf.backspace();
+                if (ke.mods.ctrl or ke.mods.alt) {
+                    try prompt_buf.deleteWordBackward();
+                } else {
+                    try prompt_buf.backspace();
+                }
                 return true;
             },
             .delete => {
@@ -651,6 +659,17 @@ pub const Editor = struct {
                     }
                     return;
                 },
+                .backspace => {
+                    self.warn_exit = false;
+                    if (self.focusedBuffer()) |b| {
+                        try b.deleteWordBackward();
+                        if (self.layout.activePane()) |p| {
+                            if (self.focus == .body) p.warn_unsaved = false;
+                            p.ensureCursorVisible(self.show_lines);
+                        }
+                    }
+                    return;
+                },
                 else => {},
             }
         }
@@ -722,7 +741,25 @@ pub const Editor = struct {
                     }
                     return;
                 },
+                .backspace => {
+                    self.warn_exit = false;
+                    if (self.focusedBuffer()) |b| {
+                        try b.deleteWordBackward();
+                        if (self.layout.activePane()) |p| {
+                            if (self.focus == .body) p.warn_unsaved = false;
+                            p.ensureCursorVisible(self.show_lines);
+                        }
+                    }
+                    return;
+                },
                 .char => |cp| switch (cp) {
+                    'h' => {
+                        self.warn_exit = false;
+                        self.focus = .replace_find;
+                        self.search_buf.selectAll();
+                        self.setStatus("Replace (Tab: switch, Enter: next, Ctrl+A: all, Esc: close)");
+                        return;
+                    },
                     'o' => {
                         try self.actionOpenUnderCursor();
                         return;
@@ -825,8 +862,12 @@ pub const Editor = struct {
             },
             .char => |cp| {
                 if (!ke.mods.ctrl and !ke.mods.alt) {
-                    try buf.insertCodepoint(cp);
-                    if (self.focus == .body) pane.warn_unsaved = false;
+                    if (self.focus == .body) {
+                        try buf.insertCodepointAutoPair(cp);
+                        pane.warn_unsaved = false;
+                    } else {
+                        try buf.insertCodepoint(cp);
+                    }
                 }
             },
             .f => {},
@@ -963,12 +1004,22 @@ pub const Editor = struct {
                 if (me.y == pane.tag_rect.y) {
                     if (me.button == .left) {
                         if (hitPaneButton(pane, me.x)) |btn| {
+                            self.click_count = 0;
                             try self.handlePaneButton(hit.col, hit.pane, btn);
                             return;
                         }
                         self.focus = .tag;
+                        const clicks = self.registerLeftClick(me.x, me.y);
                         self.placeTagCursorFromMouse(pane, me.x, me.mods.shift);
-                        self.drag = .{ .select_tag = .{ .col = hit.col, .pane = hit.pane } };
+                        if (clicks == 2) {
+                            pane.tag.selectWordAtCursor();
+                            self.drag = .none;
+                        } else if (clicks >= 3) {
+                            pane.tag.selectAll();
+                            self.drag = .none;
+                        } else {
+                            self.drag = .{ .select_tag = .{ .col = hit.col, .pane = hit.pane } };
+                        }
                     } else if (me.button == .middle or me.button == .right) {
                         self.focus = .tag;
                         self.placeTagCursorFromMouse(pane, me.x, false);
@@ -987,11 +1038,27 @@ pub const Editor = struct {
                         self.pre_click_cursor = null;
                     }
                     if (me.mods.ctrl) {
+                        self.click_count = 0;
                         self.placeBodyCursorFromMouse(pane, me.x, me.y, false);
                         try self.actionOpenUnderCursor();
                     } else {
+                        const clicks = self.registerLeftClick(me.x, me.y);
                         self.placeBodyCursorFromMouse(pane, me.x, me.y, me.mods.shift);
-                        self.drag = .{ .select_body = .{ .col = hit.col, .pane = hit.pane } };
+                        if (clicks == 2) {
+                            if (pane.body.is_dir) {
+                                self.click_count = 0;
+                                self.drag = .none;
+                                try self.actionOpenUnderCursor();
+                            } else {
+                                pane.body.selectWordAtCursor();
+                                self.drag = .none;
+                            }
+                        } else if (clicks >= 3) {
+                            pane.body.selectLineAtCursor();
+                            self.drag = .none;
+                        } else {
+                            self.drag = .{ .select_body = .{ .col = hit.col, .pane = hit.pane } };
+                        }
                     }
                 } else if (me.button == .middle or me.button == .right) {
                     if (pane.body.selectionRange() == null) {
@@ -1000,6 +1067,22 @@ pub const Editor = struct {
                 }
             },
         }
+    }
+
+    fn registerLeftClick(self: *Editor, x: u16, y: u16) u8 {
+        const now = std.Io.Clock.awake.now(self.io).nanoseconds;
+        const within_time = (now - self.last_click_ns) <= 400 * std.time.ns_per_ms;
+        const dx = if (x >= self.last_click_x) x - self.last_click_x else self.last_click_x - x;
+        const near_pos = (y == self.last_click_y and dx <= 1);
+        if (within_time and near_pos) {
+            self.click_count = if (self.click_count >= 3) 1 else self.click_count + 1;
+        } else {
+            self.click_count = 1;
+        }
+        self.last_click_ns = now;
+        self.last_click_x = x;
+        self.last_click_y = y;
+        return self.click_count;
     }
 
     fn placeBodyCursorFromMouse(self: *Editor, pane: *Pane, mx: u16, my: u16, extend: bool) void {
