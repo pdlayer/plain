@@ -6,6 +6,7 @@ const clipboard_mod = @import("clipboard.zig");
 const exec = @import("exec.zig");
 const layout_mod = @import("layout.zig");
 const recovery = @import("recovery.zig");
+const syntax = @import("syntax.zig");
 
 const Screen = screen_mod.Screen;
 const Style = screen_mod.Style;
@@ -71,6 +72,7 @@ pub const Editor = struct {
     pipe_buf: Buffer,
     focus: FocusTarget = .body,
     show_lines: bool = false,
+    syntax_enabled: bool = true,
     running: bool = true,
     warn_exit: bool = false,
     pending_save: bool = false,
@@ -766,6 +768,11 @@ pub const Editor = struct {
                     },
                     'r' => {
                         try self.actionReloadActive();
+                        return;
+                    },
+                    's' => {
+                        self.syntax_enabled = !self.syntax_enabled;
+                        self.setStatus(if (self.syntax_enabled) "Syntax highlight: on" else "Syntax highlight: off");
                         return;
                     },
                     't' => {
@@ -1619,7 +1626,7 @@ pub const Editor = struct {
         const sel_style = Style{ .reverse = true };
         const match_style = Style{ .underline = true, .bold = true };
         const bracket_style = Style{ .bold = true, .underline = true };
-        const gutter_style = Style{ .dim = true };
+        const gutter_style = Style{ .fg = .bright_black, .dim = true };
         const gutter_w: u16 = if (self.show_lines) pane.gutterWidth() else 0;
         const text_x = r.x + gutter_w;
         const text_w: u16 = if (r.w > gutter_w) r.w - gutter_w else 0;
@@ -1630,6 +1637,15 @@ pub const Editor = struct {
             self.search_buf.data.items
         else
             "";
+        const lang: syntax.Language = if (self.syntax_enabled and !pane.body.is_dir)
+            syntax.detectLanguage(pane.filePath())
+        else
+            .none;
+        var line_state: syntax.LineState = if (lang != .none)
+            syntax.stateBeforeLine(lang, pane.body.data.items, pane.body.line_starts.items, pane.scroll_y)
+        else
+            .normal;
+        var tok_buf: [syntax.max_full_line_bytes]syntax.Token = undefined;
 
         var row: u16 = 0;
         while (row < r.h) : (row += 1) {
@@ -1637,9 +1653,6 @@ pub const Editor = struct {
             const sy = r.y + row;
 
             if (line_idx >= pane.body.lineCount()) {
-                if (self.show_lines and gutter_w > 0) {
-                    self.screen.putCell(r.x + gutter_w - 1, sy, '│', gutter_style);
-                }
                 continue;
             }
 
@@ -1649,7 +1662,6 @@ pub const Editor = struct {
                 const num_w: u16 = @intCast(@min(num_str.len, gutter_w - 2));
                 const pad_x = r.x + (gutter_w - 2 - num_w);
                 _ = self.screen.drawText(pad_x, sy, num_w, num_str, gutter_style);
-                self.screen.putCell(r.x + gutter_w - 1, sy, '│', gutter_style);
             }
 
             if (text_w == 0) continue;
@@ -1657,6 +1669,24 @@ pub const Editor = struct {
             const line = pane.body.data.items[lr.start..lr.end];
             const start_in_line = buffer_mod.utf8ColToByte(line, pane.scroll_x);
             const slice = line[start_in_line..];
+
+            // For normal lines (<= 4 KiB) highlight from column 0; for huge minified lines,
+            // highlight only the visible horizontal window so rendering stays O(screen_width).
+            var tok_base: usize = 0;
+            var tok_len: usize = 0;
+            if (lang != .none) {
+                if (line.len <= tok_buf.len) {
+                    tok_base = 0;
+                    tok_len = line.len;
+                    line_state = syntax.highlightLine(lang, line, line_state, tok_buf[0..tok_len]);
+                } else {
+                    tok_base = start_in_line;
+                    const win_max = @min(slice.len, @min(@as(usize, text_w) * 4 + 64, tok_buf.len));
+                    tok_len = win_max;
+                    _ = syntax.highlightLine(lang, slice[0..tok_len], .normal, tok_buf[0..tok_len]);
+                    line_state = .normal;
+                }
+            }
 
             var col_idx: u16 = 0;
             var i: usize = 0;
@@ -1669,7 +1699,11 @@ pub const Editor = struct {
                 const in_sel = if (sel) |sr| (byte_pos >= sr.start and byte_pos < sr.end) else false;
                 const in_bracket = !in_sel and if (brackets) |br| (byte_pos == br.a or byte_pos == br.b) else false;
                 const in_match = !in_sel and isInQueryMatch(line, line_byte, highlight_query);
-                const style = if (in_sel) sel_style else if (in_match) match_style else if (in_bracket) bracket_style else normal_style;
+                const base_style = if (lang != .none and line_byte >= tok_base and (line_byte - tok_base) < tok_len)
+                    syntax.styleForToken(tok_buf[line_byte - tok_base])
+                else
+                    normal_style;
+                const style = if (in_sel) sel_style else if (in_match) match_style else if (in_bracket) bracket_style else base_style;
 
                 if (cp == '\t') {
                     var spaces: u16 = 0;

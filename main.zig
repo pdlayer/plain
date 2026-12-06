@@ -2,7 +2,7 @@ const std = @import("std");
 const posix = std.posix;
 const editor_mod = @import("editor.zig");
 
-const version_str = "plain 0.2.1\n";
+const version_str = "plain 0.3.0\n";
 const help_str =
     \\plain — minimal tiling TUI editor (micro-like controls, acme-like layout)
     \\
@@ -35,6 +35,7 @@ const help_str =
     \\  Alt+Shift+L/R   Move active pane to adjacent column
     \\  Ctrl+Up/Down    Move current line(s) up / down (or Alt+Shift+Up/Down)
     \\  Alt+R           Reload active file from disk
+    \\  Alt+S           Toggle syntax highlighting
     \\  Alt+T           Toggle focus between pane tag and body
     \\
     \\Mouse:
@@ -107,5 +108,6 @@ test {
     _ = @import("exec.zig");
     _ = @import("layout.zig");
     _ = @import("recovery.zig");
+    _ = @import("syntax.zig");
     _ = @import("editor.zig");
 }
