@@ -44,6 +44,8 @@ pub const Pane = struct {
     tag_scroll_x: usize = 0,
     weight: u32 = 100,
     warn_unsaved: bool = false,
+    warn_external: bool = false,
+    warn_reload: bool = false,
     rect: Rect = .{},
     tag_rect: Rect = .{},
     body_rect: Rect = .{},
@@ -206,6 +208,58 @@ pub const Layout = struct {
         return true;
     }
 
+    pub fn moveActivePaneColumn(self: *Layout, delta: i8) !bool {
+        if (self.active_col >= self.columns.items.len) return false;
+        const src_col = &self.columns.items[self.active_col];
+        if (self.active_pane >= src_col.panes.items.len) return false;
+
+        if (delta < 0) {
+            if (self.active_col == 0) {
+                if (src_col.panes.items.len <= 1) return false;
+                // Pop into a new leftmost column
+                const pane = src_col.panes.orderedRemove(self.active_pane);
+                var new_col = Column{};
+                try new_col.panes.append(self.allocator, pane);
+                try self.columns.insert(self.allocator, 0, new_col);
+                self.active_col = 0;
+                self.active_pane = 0;
+                return true;
+            }
+            const pane = src_col.panes.orderedRemove(self.active_pane);
+            const target_col = self.active_col - 1;
+            try self.columns.items[target_col].panes.append(self.allocator, pane);
+            if (self.columns.items[self.active_col].panes.items.len == 0) {
+                var removed = self.columns.orderedRemove(self.active_col);
+                removed.deinit(self.allocator);
+            }
+            self.active_col = target_col;
+            self.active_pane = self.columns.items[target_col].panes.items.len - 1;
+            return true;
+        } else {
+            if (self.active_col + 1 >= self.columns.items.len) {
+                if (src_col.panes.items.len <= 1) return false;
+                const pane = src_col.panes.orderedRemove(self.active_pane);
+                var new_col = Column{};
+                try new_col.panes.append(self.allocator, pane);
+                try self.columns.append(self.allocator, new_col);
+                self.active_col = self.columns.items.len - 1;
+                self.active_pane = 0;
+                return true;
+            }
+            const pane = src_col.panes.orderedRemove(self.active_pane);
+            var target_col = self.active_col + 1;
+            try self.columns.items[target_col].panes.append(self.allocator, pane);
+            if (self.columns.items[self.active_col].panes.items.len == 0) {
+                var removed = self.columns.orderedRemove(self.active_col);
+                removed.deinit(self.allocator);
+                target_col -= 1;
+            }
+            self.active_col = target_col;
+            self.active_pane = self.columns.items[target_col].panes.items.len - 1;
+            return true;
+        }
+    }
+
     pub fn hasDirtyPanes(self: *const Layout) bool {
         for (self.columns.items) |col| {
             for (col.panes.items) |pane| {
@@ -317,4 +371,10 @@ test "layout computes columns and panes cleanly" {
     try std.testing.expectEqual(@as(u16, 40), layout.columns.items[0].rect.w);
     try std.testing.expectEqual(@as(u16, 40), layout.columns.items[1].rect.w);
     try std.testing.expectEqual(@as(?usize, 0), layout.columnSeparatorAt(40, 5));
+
+    layout.active_col = 0;
+    layout.active_pane = 1;
+    try std.testing.expect(try layout.moveActivePaneColumn(1));
+    try std.testing.expectEqual(@as(usize, 1), layout.columns.items[0].panes.items.len);
+    try std.testing.expectEqual(@as(usize, 2), layout.columns.items[1].panes.items.len);
 }

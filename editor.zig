@@ -74,6 +74,9 @@ pub const Editor = struct {
     warn_exit: bool = false,
     pending_save: bool = false,
     drag: DragMode = .none,
+    mouse_left_down: bool = false,
+    mouse_right_down: bool = false,
+    mouse_chord_fired: bool = false,
     status_msg: [256]u8 = undefined,
     status_len: usize = 0,
 
@@ -526,6 +529,28 @@ pub const Editor = struct {
                     if (self.layout.activePane()) |p| p.ensureCursorVisible(self.show_lines);
                     return;
                 },
+                .up => {
+                    if (self.focus == .body) {
+                        if (self.layout.activePane()) |p| {
+                            if (try p.body.moveLinesUp()) {
+                                p.warn_unsaved = false;
+                                p.ensureCursorVisible(self.show_lines);
+                            }
+                        }
+                    }
+                    return;
+                },
+                .down => {
+                    if (self.focus == .body) {
+                        if (self.layout.activePane()) |p| {
+                            if (try p.body.moveLinesDown()) {
+                                p.warn_unsaved = false;
+                                p.ensureCursorVisible(self.show_lines);
+                            }
+                        }
+                    }
+                    return;
+                },
                 else => {},
             }
         }
@@ -539,7 +564,11 @@ pub const Editor = struct {
                     return;
                 },
                 .left => {
-                    if (self.layout.active_col > 0) {
+                    if (ke.mods.shift) {
+                        if (try self.layout.moveActivePaneColumn(-1)) {
+                            self.setStatus("Moved pane left");
+                        }
+                    } else if (self.layout.active_col > 0) {
                         self.layout.active_col -= 1;
                         self.layout.active_pane = @min(self.layout.active_pane, self.layout.columns.items[self.layout.active_col].panes.items.len - 1);
                         self.focus = .body;
@@ -547,7 +576,11 @@ pub const Editor = struct {
                     return;
                 },
                 .right => {
-                    if (self.layout.active_col + 1 < self.layout.columns.items.len) {
+                    if (ke.mods.shift) {
+                        if (try self.layout.moveActivePaneColumn(1)) {
+                            self.setStatus("Moved pane right");
+                        }
+                    } else if (self.layout.active_col + 1 < self.layout.columns.items.len) {
                         self.layout.active_col += 1;
                         self.layout.active_pane = @min(self.layout.active_pane, self.layout.columns.items[self.layout.active_col].panes.items.len - 1);
                         self.focus = .body;
@@ -555,23 +588,47 @@ pub const Editor = struct {
                     return;
                 },
                 .up => {
-                    if (self.layout.active_pane > 0) {
+                    if (ke.mods.shift) {
+                        if (self.focus == .body) {
+                            if (self.layout.activePane()) |p| {
+                                if (try p.body.moveLinesUp()) {
+                                    p.warn_unsaved = false;
+                                    p.ensureCursorVisible(self.show_lines);
+                                }
+                            }
+                        }
+                    } else if (self.layout.active_pane > 0) {
                         self.layout.active_pane -= 1;
                         self.focus = .body;
                     }
                     return;
                 },
                 .down => {
-                    const col = &self.layout.columns.items[self.layout.active_col];
-                    if (self.layout.active_pane + 1 < col.panes.items.len) {
-                        self.layout.active_pane += 1;
-                        self.focus = .body;
+                    if (ke.mods.shift) {
+                        if (self.focus == .body) {
+                            if (self.layout.activePane()) |p| {
+                                if (try p.body.moveLinesDown()) {
+                                    p.warn_unsaved = false;
+                                    p.ensureCursorVisible(self.show_lines);
+                                }
+                            }
+                        }
+                    } else {
+                        const col = &self.layout.columns.items[self.layout.active_col];
+                        if (self.layout.active_pane + 1 < col.panes.items.len) {
+                            self.layout.active_pane += 1;
+                            self.focus = .body;
+                        }
                     }
                     return;
                 },
                 .char => |cp| switch (cp) {
                     'o' => {
                         try self.actionOpenUnderCursor();
+                        return;
+                    },
+                    'r' => {
+                        try self.actionReloadActive();
                         return;
                     },
                     't' => {
@@ -700,8 +757,21 @@ pub const Editor = struct {
             },
             .release => {
                 self.drag = .none;
+                if (me.button == .left) {
+                    self.mouse_left_down = false;
+                } else if (me.button == .right) {
+                    const fire_open = self.mouse_right_down and !self.mouse_chord_fired;
+                    self.mouse_right_down = false;
+                    if (fire_open) {
+                        try self.actionOpenUnderCursor();
+                    }
+                }
+                if (!self.mouse_left_down and !self.mouse_right_down) {
+                    self.mouse_chord_fired = false;
+                }
             },
             .drag => {
+                if (self.mouse_chord_fired) return;
                 switch (self.drag) {
                     .none => {},
                     .resize_col => |sep_idx| {
@@ -726,6 +796,34 @@ pub const Editor = struct {
                 }
             },
             .press => {
+                // Mouse chords:
+                //   LMB + RMB -> Save
+                //   LMB + MMB -> Cut
+                //   RMB + LMB -> Paste
+                if (me.button == .right and self.mouse_left_down) {
+                    self.mouse_right_down = true;
+                    self.mouse_chord_fired = true;
+                    self.drag = .none;
+                    try self.actionSaveActive();
+                    return;
+                }
+                if (me.button == .middle and self.mouse_left_down) {
+                    self.mouse_chord_fired = true;
+                    self.drag = .none;
+                    try self.actionCut();
+                    return;
+                }
+                if (me.button == .left and self.mouse_right_down) {
+                    self.mouse_left_down = true;
+                    self.mouse_chord_fired = true;
+                    self.drag = .none;
+                    try self.actionPaste();
+                    return;
+                }
+
+                if (me.button == .left) self.mouse_left_down = true;
+                if (me.button == .right) self.mouse_right_down = true;
+
                 // Global bar on row 0
                 if (me.y == 0 and me.button == .left) {
                     try self.handleGlobalBarClick(me.x);
@@ -759,6 +857,9 @@ pub const Editor = struct {
                         self.focus = .tag;
                         self.placeTagCursorFromMouse(pane, me.x, false);
                         try self.actionRunCommand();
+                    } else if (me.button == .right) {
+                        self.focus = .tag;
+                        self.placeTagCursorFromMouse(pane, me.x, false);
                     }
                     return;
                 }
@@ -778,6 +879,10 @@ pub const Editor = struct {
                         self.placeBodyCursorFromMouse(pane, me.x, me.y, false);
                     }
                     try self.actionRunCommand();
+                } else if (me.button == .right) {
+                    if (pane.body.selectionRange() == null) {
+                        self.placeBodyCursorFromMouse(pane, me.x, me.y, false);
+                    }
                 }
             },
         }
@@ -895,13 +1000,43 @@ pub const Editor = struct {
             self.setStatus("Save as: type file path in tag and press Enter");
             return;
         }
+        if (pane.body.changedOnDisk(self.io, path) and !pane.warn_external) {
+            pane.warn_external = true;
+            self.setStatus("File changed on disk — Save again to overwrite, or Alt+R to reload");
+            return;
+        }
         pane.body.saveToPath(self.io, path) catch |err| {
             self.setStatusFmt("Save failed ({s}): {s}", .{ path, @errorName(err) });
             return;
         };
         self.pending_save = false;
         pane.warn_unsaved = false;
+        pane.warn_external = false;
+        pane.warn_reload = false;
         self.setStatusFmt("Saved {s}", .{path});
+    }
+
+    fn actionReloadActive(self: *Editor) !void {
+        const pane = self.layout.activePane() orelse return;
+        const path = pane.filePath();
+        if (path.len == 0) {
+            self.setStatus("No file path to reload");
+            return;
+        }
+        if (pane.body.isDirty() and !pane.warn_reload) {
+            pane.warn_reload = true;
+            self.setStatus("Unsaved changes — press Alt+R again to reload from disk");
+            return;
+        }
+        pane.body.loadFromPath(self.io, path) catch |err| {
+            self.setStatusFmt("Reload failed ({s}): {s}", .{ path, @errorName(err) });
+            return;
+        };
+        pane.warn_unsaved = false;
+        pane.warn_external = false;
+        pane.warn_reload = false;
+        pane.ensureCursorVisible(self.show_lines);
+        self.setStatusFmt("Reloaded {s}", .{path});
     }
 
     fn actionSaveAll(self: *Editor) !void {
@@ -1278,11 +1413,13 @@ pub const Editor = struct {
         const normal_style = Style{};
         const sel_style = Style{ .reverse = true };
         const match_style = Style{ .underline = true, .bold = true };
+        const bracket_style = Style{ .bold = true, .underline = true };
         const gutter_style = Style{ .dim = true };
         const gutter_w: u16 = if (self.show_lines) pane.gutterWidth() else 0;
         const text_x = r.x + gutter_w;
         const text_w: u16 = if (r.w > gutter_w) r.w - gutter_w else 0;
         const sel = pane.body.selectionRange();
+        const brackets = if (is_active) pane.body.matchingBracket() else null;
         const highlight_query: []const u8 = if (is_active and
             (self.focus == .search or self.focus == .replace_find or self.focus == .replace_with))
             self.search_buf.data.items
@@ -1325,8 +1462,9 @@ pub const Editor = struct {
                 const end = @min(i + len, slice.len);
                 const cp = std.unicode.utf8Decode(slice[i..end]) catch '?';
                 const in_sel = if (sel) |sr| (byte_pos >= sr.start and byte_pos < sr.end) else false;
+                const in_bracket = !in_sel and if (brackets) |br| (byte_pos == br.a or byte_pos == br.b) else false;
                 const in_match = !in_sel and isInQueryMatch(line, line_byte, highlight_query);
-                const style = if (in_sel) sel_style else if (in_match) match_style else normal_style;
+                const style = if (in_sel) sel_style else if (in_match) match_style else if (in_bracket) bracket_style else normal_style;
 
                 if (cp == '\t') {
                     var spaces: u16 = 0;
@@ -1335,8 +1473,14 @@ pub const Editor = struct {
                         col_idx += 1;
                     }
                 } else {
-                    self.screen.putCell(text_x + col_idx, sy, cp, style);
-                    col_idx += 1;
+                    const cw = screen_mod.charWidth(cp);
+                    if (cw == 0) {
+                        i = end;
+                        continue;
+                    }
+                    if (col_idx + cw > text_w) break;
+                    self.screen.putWideCell(text_x + col_idx, sy, cp, cw, style);
+                    col_idx += cw;
                 }
                 i = end;
             }

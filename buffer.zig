@@ -1,4 +1,18 @@
 const std = @import("std");
+const screen_mod = @import("screen.zig");
+
+pub const Mtime = struct {
+    nanoseconds: i96,
+
+    pub fn eql(a: Mtime, b: Mtime) bool {
+        return a.nanoseconds == b.nanoseconds;
+    }
+};
+
+pub const BracketPair = struct {
+    a: usize,
+    b: usize,
+};
 
 pub const Pos = struct {
     line: usize,
@@ -40,6 +54,7 @@ pub const Buffer = struct {
     redo_stack: std.ArrayList(EditOp) = .empty,
     saved_undo_depth: ?usize = 0,
     is_dir: bool = false,
+    disk_mtime: ?Mtime = null,
     next_group_id: u32 = 1,
     active_group_id: ?u32 = null,
     undo_break: bool = true,
@@ -473,6 +488,128 @@ pub const Buffer = struct {
         self.desired_col = null;
     }
 
+    pub fn moveLinesUp(self: *Buffer) !bool {
+        const LineSpan = struct { first: usize, last: usize };
+        const span: LineSpan = if (self.selectionRange()) |r|
+            .{ .first = self.offsetToPos(r.start).line, .last = self.offsetToPos(r.end).line }
+        else blk: {
+            const l = self.offsetToPos(self.cursor).line;
+            break :blk .{ .first = l, .last = l };
+        };
+        if (span.first == 0) return false;
+
+        const prev_r = self.lineRange(span.first - 1);
+        const block_start = self.lineRange(span.first).start;
+        const block_end = self.lineRange(span.last).end;
+
+        const prev_line = try self.allocator.dupe(u8, self.data.items[prev_r.start..prev_r.end]);
+        defer self.allocator.free(prev_line);
+        const block_text = try self.allocator.dupe(u8, self.data.items[block_start..block_end]);
+        defer self.allocator.free(block_text);
+
+        var swapped = std.ArrayList(u8).empty;
+        defer swapped.deinit(self.allocator);
+        try swapped.appendSlice(self.allocator, block_text);
+        try swapped.append(self.allocator, '\n');
+        try swapped.appendSlice(self.allocator, prev_line);
+
+        const had_sel = self.selectionRange();
+        const cursor_delta = self.cursor - block_start;
+
+        try self.replaceRange(prev_r.start, block_end, swapped.items);
+        if (had_sel) |sr| {
+            const shift = prev_line.len + 1;
+            self.anchor = sr.start - shift;
+            self.cursor = sr.end - shift;
+        } else {
+            self.cursor = prev_r.start + cursor_delta;
+        }
+        self.desired_col = null;
+        return true;
+    }
+
+    pub fn moveLinesDown(self: *Buffer) !bool {
+        const LineSpan = struct { first: usize, last: usize };
+        const span: LineSpan = if (self.selectionRange()) |r|
+            .{ .first = self.offsetToPos(r.start).line, .last = self.offsetToPos(r.end).line }
+        else blk: {
+            const l = self.offsetToPos(self.cursor).line;
+            break :blk .{ .first = l, .last = l };
+        };
+        if (span.last + 1 >= self.lineCount()) return false;
+
+        const block_start = self.lineRange(span.first).start;
+        const block_end = self.lineRange(span.last).end;
+        const next_r = self.lineRange(span.last + 1);
+
+        const block_text = try self.allocator.dupe(u8, self.data.items[block_start..block_end]);
+        defer self.allocator.free(block_text);
+        const next_line = try self.allocator.dupe(u8, self.data.items[next_r.start..next_r.end]);
+        defer self.allocator.free(next_line);
+
+        var swapped = std.ArrayList(u8).empty;
+        defer swapped.deinit(self.allocator);
+        try swapped.appendSlice(self.allocator, next_line);
+        try swapped.append(self.allocator, '\n');
+        try swapped.appendSlice(self.allocator, block_text);
+
+        const had_sel = self.selectionRange();
+        const cursor_delta = self.cursor - block_start;
+        const shift = next_line.len + 1;
+
+        try self.replaceRange(block_start, next_r.end, swapped.items);
+        if (had_sel) |sr| {
+            self.anchor = sr.start + shift;
+            self.cursor = sr.end + shift;
+        } else {
+            self.cursor = block_start + shift + cursor_delta;
+        }
+        self.desired_col = null;
+        return true;
+    }
+
+    pub fn matchingBracket(self: *const Buffer) ?BracketPair {
+        const bytes = self.data.items;
+        if (bytes.len == 0) return null;
+
+        // Prefer bracket directly under cursor, then immediately before cursor
+        var pos: ?usize = null;
+        if (self.cursor < bytes.len and isBracket(bytes[self.cursor])) {
+            pos = self.cursor;
+        } else if (self.cursor > 0 and isBracket(bytes[self.cursor - 1])) {
+            pos = self.cursor - 1;
+        }
+        const start = pos orelse return null;
+        const ch = bytes[start];
+
+        const info = bracketInfo(ch) orelse return null;
+        var depth: usize = 0;
+        if (info.forward) {
+            var i = start;
+            while (i < bytes.len) : (i += 1) {
+                if (bytes[i] == ch) {
+                    depth += 1;
+                } else if (bytes[i] == info.match) {
+                    depth -= 1;
+                    if (depth == 0) return .{ .a = start, .b = i };
+                }
+            }
+        } else {
+            var i = start;
+            while (true) {
+                if (bytes[i] == ch) {
+                    depth += 1;
+                } else if (bytes[i] == info.match) {
+                    depth -= 1;
+                    if (depth == 0) return .{ .a = i, .b = start };
+                }
+                if (i == 0) break;
+                i -= 1;
+            }
+        }
+        return null;
+    }
+
     pub fn insertNewlineAutoIndent(self: *Buffer) !void {
         self.beginGroup();
         defer self.endGroup();
@@ -828,6 +965,7 @@ pub const Buffer = struct {
         const file = cwd.openFile(io, path, .{}) catch |err| switch (err) {
             error.FileNotFound => {
                 try self.setTextRaw("");
+                self.disk_mtime = null;
                 return;
             },
             else => return err,
@@ -854,6 +992,13 @@ pub const Buffer = struct {
         }
 
         try self.setTextRaw(content.items);
+        self.disk_mtime = queryFileMtime(io, path);
+    }
+
+    pub fn changedOnDisk(self: *const Buffer, io: std.Io, path: []const u8) bool {
+        const prev = self.disk_mtime orelse return false;
+        const cur = queryFileMtime(io, path) orelse return false;
+        return !prev.eql(cur);
     }
 
     pub fn saveToPath(self: *Buffer, io: std.Io, path: []const u8) !void {
@@ -866,18 +1011,46 @@ pub const Buffer = struct {
         try writer.interface.flush();
         self.is_dir = false;
         self.markSaved();
+        self.disk_mtime = queryFileMtime(io, path);
     }
 };
 
+fn queryFileMtime(io: std.Io, path: []const u8) ?Mtime {
+    if (path.len == 0) return null;
+    const st = std.Io.Dir.cwd().statFile(io, path, .{}) catch return null;
+    return .{ .nanoseconds = st.mtime.nanoseconds };
+}
+
+fn isBracket(ch: u8) bool {
+    return switch (ch) {
+        '(', ')', '[', ']', '{', '}' => true,
+        else => false,
+    };
+}
+
+fn bracketInfo(ch: u8) ?struct { match: u8, forward: bool } {
+    return switch (ch) {
+        '(' => .{ .match = ')', .forward = true },
+        '[' => .{ .match = ']', .forward = true },
+        '{' => .{ .match = '}', .forward = true },
+        ')' => .{ .match = '(', .forward = false },
+        ']' => .{ .match = '[', .forward = false },
+        '}' => .{ .match = '{', .forward = false },
+        else => null,
+    };
+}
+
 pub fn utf8Count(s: []const u8) usize {
-    var count: usize = 0;
+    var width: usize = 0;
     var i: usize = 0;
     while (i < s.len) {
         const len = std.unicode.utf8ByteSequenceLength(s[i]) catch 1;
-        i = @min(i + len, s.len);
-        count += 1;
+        const end = @min(i + len, s.len);
+        const cp = std.unicode.utf8Decode(s[i..end]) catch '?';
+        width += if (cp == '\t') 4 else screen_mod.charWidth(cp);
+        i = end;
     }
-    return count;
+    return width;
 }
 
 pub fn utf8ColToByte(s: []const u8, target_col: usize) usize {
@@ -885,8 +1058,12 @@ pub fn utf8ColToByte(s: []const u8, target_col: usize) usize {
     var i: usize = 0;
     while (i < s.len and col < target_col) {
         const len = std.unicode.utf8ByteSequenceLength(s[i]) catch 1;
-        i = @min(i + len, s.len);
-        col += 1;
+        const end = @min(i + len, s.len);
+        const cp = std.unicode.utf8Decode(s[i..end]) catch '?';
+        const w: usize = if (cp == '\t') 4 else screen_mod.charWidth(cp);
+        if (col + w > target_col) break;
+        col += w;
+        i = end;
     }
     return i;
 }
@@ -981,4 +1158,25 @@ test "buffer search and tokenAtCursor" {
     b.cursor = 0;
     try std.testing.expect(b.findNext("second"));
     try std.testing.expectEqualStrings("second", b.selectedText());
+}
+
+test "buffer matching brackets, moveLinesUp/Down, and wide char width" {
+    var b = try Buffer.init(std.testing.allocator);
+    defer b.deinit();
+
+    try b.setTextRaw("fn main() { a[0] }");
+    b.cursor = 10; // '{'
+    const pair = b.matchingBracket().?;
+    try std.testing.expectEqual(@as(usize, 10), pair.a);
+    try std.testing.expectEqual(@as(usize, 17), pair.b);
+
+    try b.setTextRaw("first\nsecond\nthird");
+    b.cursor = 7; // on 'second'
+    try std.testing.expect(try b.moveLinesUp());
+    try std.testing.expectEqualStrings("second\nfirst\nthird", b.data.items);
+    try std.testing.expect(try b.moveLinesDown());
+    try std.testing.expectEqualStrings("first\nsecond\nthird", b.data.items);
+
+    try std.testing.expectEqual(@as(usize, 4), utf8Count("a中b"));
+    try std.testing.expectEqual(@as(usize, 4), utf8ColToByte("a中b", 3));
 }

@@ -31,7 +31,17 @@ const help_str =
     \\  Alt+Enter       Run command into +Output (prefix with '|' to pipe)
     \\  Middle Click    Run selected command or word (prefix with '|' to pipe)
     \\  Alt+Arrows      Move focus between panes and columns
+    \\  Alt+Shift+L/R   Move active pane to adjacent column
+    \\  Ctrl+Up/Down    Move current line(s) up / down (or Alt+Shift+Up/Down)
+    \\  Alt+R           Reload active file from disk
     \\  Alt+T           Toggle focus between pane tag and body
+    \\
+    \\Mouse:
+    \\  LMB + RMB       Save active pane
+    \\  LMB + MMB       Cut selection / line
+    \\  RMB + LMB       Paste at cursor
+    \\  Right Click     Open file/dir under cursor (supports path:line:col)
+    \\  Middle Click    Run selected command or word (prefix with '|' to pipe)
     \\
 ;
 
