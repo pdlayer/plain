@@ -1,118 +1,76 @@
 # plain
 
-Minimal tiling TUI text editor written in Zig — `micro`-like controls with `acme`-like column tiling, editable window tags, live shared views, and zero external dependencies.
+plain is a terminal text editor that combines `micro`-style keybindings with `acme`-style column tiling. Files open in columns of stacked panes; each pane has an editable header with clickable actions, and everything works without external runtime dependencies.
 
-## Features
+```
+$ plain main.zig
+$ plain .
+$ plain --resume
+$ git diff | plain
+```
 
-- **Acme-style tiling**: columns left-to-right, panes stacked top-to-bottom, draggable column separators and pane headers (vertical resize), live shared views (`Zerox`), `Dump`/`Load` sessions (`plain --resume`), and keyboard pane movement (`Alt+Shift+Left/Right`).
-- **Editable pane tags & clickable buttons**: edit the file path or append a command right in the pane header; `Tab` completes file paths; click `New`, `Zerox`, `Copy`, `Cut`, `Paste`, `Save`, `X` with LMB.
-- **Familiar editing**: grouped word-level Undo/Redo (`Ctrl+Z`/`Ctrl+Y`), auto-closing brackets/quotes (`()`, `[]`, `{}`, `""`, `''`), matching bracket highlight, per-filetype/auto-detected tabs & spaces (`Makefile`, Go, 2/4 spaces), `Ctrl+/` comments, `Alt+=`/`Alt+-` number inc/dec (decimal & `0x` hex), `Ctrl+Backspace` word delete, `Ctrl+D` duplicate line/selection, `Ctrl+K` delete line(s), `Ctrl+Up/Down` move line(s).
-- **Search, replace & navigation**: `Ctrl+F` (highlights all matches), `Alt+F` / `F3` / `Shift+F3` quick word search, `Alt+G` built-in pure-Zig project search into `+Search` (no external `rg`/`grep`), `Ctrl+H` / `Alt+H` find & replace, `Ctrl+G` go to `line[:col]`, `Alt+[` / `Alt+]` jump history, ghost line numbers (`Ctrl+L` / `Lines`), and multi-column directory listings (`plain .`).
-- **ANSI syntax highlighting**: built-in highlighting for Zig, Rust, C/C++, Python, Shell/`PKGBUILD`, Go, JS/TS, JSON, TOML/INI, YAML, Markdown, Makefile, Nix, SQL, and Diff (`Alt+S` to toggle). Respects your terminal's ANSI palette and windows huge/minified lines so rendering stays fast.
-- **Built-in Diff & Watch**: `Diff` / `Alt+V` computes a unified diff against disk in pure Zig (`+Diff`, zero external processes); `Watch <cmd>` re-runs `<cmd>` into `+Output` on every save.
-- **System clipboard**: OSC 52 plus automatic integration with `pbcopy`/`pbpaste` (macOS), `wl-copy`/`wl-paste` (Wayland), and `xclip`/`xsel` (X11).
-- **Atomic saves & crash recovery**: atomic temp-file + `fsync` + `rename` saves preserving file permissions and symlinks, external modification guard + `Alt+R` reload, and periodic crash-recovery drafts (mode `0600`, `SIGTERM`/`SIGHUP` flush).
-- **Live-reloading config**: `~/.config/plain/config` watched via `inotify` on Linux.
-- **Layout-independent shortcuts**: works under non-Latin keyboard layouts and Caps Lock.
+## What you get
+
+- **Column tiling** — arrange files side by side and stacked vertically. Drag column borders horizontally or pane headers vertically to resize; open a second live view of the same buffer with `Zerox`.
+- **Familiar editing** — `Ctrl+S/C/X/V/Z/Y/F/H/G/A`, grouped word-level undo, auto-closing brackets and quotes, matching bracket highlight, per-filetype/auto-detected tabs and spaces (`Makefile` and Go use tabs), `Ctrl+/` comments, and `Alt+=`/`Alt+-` number inc/dec.
+- **Built-in search and diff** — `Alt+G` searches across project files in-process (no `rg`/`grep` spawned) into `+Search`; `Alt+V` or `Diff` shows a pure-Zig unified diff against disk in `+Diff`.
+- **ANSI syntax highlighting** — respects your terminal theme across 15 languages (Zig, Rust, C/C++, Python, Shell/`PKGBUILD`, Go, JS/TS, JSON, TOML, YAML, Markdown, Makefile, Nix, SQL, Diff) and windows huge minified lines so scrolling stays fast.
+- **Safe saves and recovery** — atomic temp-file + `fsync` + `rename` saves preserving permissions and symlinks, external-change warnings with `Alt+R` reload, and periodic `0600` crash-recovery drafts in `$XDG_STATE_HOME/plain/recovery/`.
+- **System clipboard and stdin** — copies via OSC 52 plus `pbcopy`, `wl-copy`, `xclip`, or `xsel`. Piping into `plain` opens `+stdin` and attaches TUI input to `/dev/tty`.
+- **Layout-independent shortcuts** — `Ctrl`/`Alt` bindings follow physical keys under non-Latin layouts and Caps Lock.
+
+## Mouse and tags
+
+Each pane starts with an editable tag line showing its file path on the left and clickable buttons (`New`, `Zerox`, `Copy`, `Cut`, `Paste`, `Save`, `X`) on the right. Press `Tab` inside a tag to complete file paths.
+
+- **Click / drag (LMB)** — move cursor, select text, or click buttons. Double-click selects a word (or opens a file/folder in a directory pane); triple-click selects the whole line.
+- **Chords (press in either order)** — `LMB+RMB` saves the active pane, `LMB+MMB` cuts selection/line, `RMB+MMB` pastes at cursor.
+- **Right click** (or `Ctrl+LMB`) — opens `path[:line[:col]]` or a directory in a pane.
+- **Middle click** (or `Alt+Enter`) — runs selected text or a tag command:
+  - `| cmd` pipes the selection (or whole buffer) through `cmd` and replaces it;
+  - `< cmd` inserts stdout at the cursor;
+  - `> cmd` sends selection/buffer to `cmd` and shows output in `+Output`;
+  - `Watch <cmd>` re-runs `<cmd>` into `+Output` on every save (bare `Watch` stops it);
+  - `Diff`, `Zerox`, `Dump [file]`, and `Load [file]` run directly without a shell.
+
+## Keybindings
+
+| Key | Action |
+|---|---|
+| `Ctrl+S` / `Ctrl+W` / `Ctrl+Q` | Save / close pane / quit (press twice if unsaved) |
+| `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | Copy / cut / paste |
+| `Ctrl+Z` / `Ctrl+Y` | Undo / redo |
+| `Ctrl+F` / `Ctrl+H` (`Alt+H`) | Find / find & replace |
+| `Alt+F`, `F3` / `Shift+F3` | Search word under cursor; next / previous match |
+| `Alt+G` / `Ctrl+G` | Project search (`+Search`) / go to `line[:col]` |
+| `Alt+[` / `Alt+]` | Jump back / forward in location history |
+| `Ctrl+/` | Toggle line or block comment |
+| `Alt+=` / `Alt+-` | Increment / decrement decimal or `0x` hex number |
+| `Ctrl+Backspace` | Delete word backward |
+| `Ctrl+D` / `Ctrl+K` / `Ctrl+Up/Down` | Duplicate / delete / move current line(s) |
+| `Ctrl+P` | Pipe selection or buffer through a shell command |
+| `Alt+D` / `Alt+V` | `Zerox` live view / built-in `Diff` against disk |
+| `Ctrl+L` / `Alt+S` / `Alt+R` | Toggle ghost line numbers / syntax / reload from disk |
+| `Alt+Arrows` / `Alt+Shift+L/R` | Move focus / move pane to adjacent column |
 
 ## Build
 
-Requires Zig `0.17.1`.
+Requires Zig 0.17.1.
 
-```sh
-# Static Linux musl build (ReleaseSafe)
-zig build -Dtarget=x86_64-linux-musl -Doptimize=ReleaseSafe
-
-# Native build (Linux / macOS / FreeBSD)
+```
+git clone https://github.com/pdlayer/plain
+cd plain
 zig build -Doptimize=ReleaseSafe
-
-# Run unit tests
 zig build test
 ```
 
-## Usage
+For a static Linux binary: `zig build -Dtarget=x86_64-linux-musl -Doptimize=ReleaseSafe`.
 
-```sh
-plain [file_or_dir ...]
-plain .
-plain --resume
-git diff | plain
+## Configure
+
+Create `$XDG_CONFIG_HOME/plain/config` (default `~/.config/plain/config`). On Linux, changes are reloaded live via `inotify`:
+
 ```
-
-## Mouse
-
-| Action | Behavior |
-| --- | --- |
-| `LMB` click / drag | Place cursor / select text (or click header/top-bar buttons) |
-| `Double Click` | Select word (in a directory buffer: open file or subdirectory) |
-| `Triple Click` | Select entire line (in a tag: select entire tag) |
-| `LMB + RMB` | **Save** active pane (either press order) |
-| `LMB + MMB` | **Cut** selection or current line (either press order) |
-| `RMB + MMB` | **Paste** at cursor (either press order) |
-| `Right Click` | **Open** `path[:line[:col]]` or directory under cursor |
-| `Middle Click` | **Run** selected text, tag command, `\|cmd`, `<cmd`, or `>cmd` |
-| `Ctrl + LMB` | **Open** `path[:line[:col]]` or directory under cursor |
-| `Drag pane header` | Resize pane height vertically within its column |
-| `Drag column separator` | Resize adjacent columns horizontally |
-| `Scroll wheel` | Scroll pane under pointer |
-
-## Tag Commands
-
-Type a command after the file path in a pane header (or in an empty header) and run it with `Enter`, `Alt+Enter`, or `Middle Click`:
-
-| Command | Behavior |
-| --- | --- |
-| `\| cmd` | Pipe selection (or entire buffer) through `cmd` and replace with stdout |
-| `< cmd` | Insert stdout of `cmd` at the cursor |
-| `> cmd` | Send selection (or buffer) to `cmd` stdin and show output in `+Output` |
-| `Watch <cmd>` | Automatically re-run `<cmd>` into `+Output` on every Save (bare `Watch` disables) |
-| `Diff` | Show built-in unified diff against disk in `+Diff` |
-| `Zerox` | Open a second live view sharing the same buffer |
-| `Dump [file]` | Save current columns, open files, and cursor positions |
-| `Load [file]` | Restore a previously saved session |
-
-## Shortcuts
-
-| Binding | Action |
-| --- | --- |
-| `Ctrl+S` | Save active pane |
-| `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | Copy / Cut / Paste |
-| `Ctrl+Z` / `Ctrl+Y` | Undo / Redo |
-| `Ctrl+F` | Find (highlights all matches) |
-| `Alt+F` | Search word under cursor without opening Find bar |
-| `F3` / `Shift+F3` (`Alt+N` / `Alt+P`) | Next / previous match |
-| `Alt+G` | Built-in project search into `+Search` |
-| `Ctrl+H` / `Alt+H` | Find & Replace (`Tab` switch, `Enter` next, `Ctrl+A` all) |
-| `Ctrl+G` | Go to `line[:col]` |
-| `Alt+[` / `Alt+]` | Jump back / forward in location history |
-| `Ctrl+/` | Toggle line/block comment |
-| `Alt+=` / `Alt+-` | Increment / decrement number under cursor (decimal or `0x` hex) |
-| `Alt+D` | Zerox: open live shared view of active pane |
-| `Alt+V` | Built-in unified diff against disk into `+Diff` |
-| `Ctrl+P` | Pipe selection (or buffer) through shell command |
-| `Ctrl+Backspace` / `Alt+Backspace` | Delete word backward |
-| `Ctrl+D` | Duplicate line or selection |
-| `Ctrl+K` | Delete current line(s) |
-| `Ctrl+Up/Down` (`Alt+Shift+Up/Down`) | Move current line(s) up / down |
-| `Tab` / `Shift+Tab` | Indent / outdent (auto-detects tabs/spaces; in tag: `Tab` completes paths) |
-| `Ctrl+A` | Select all |
-| `Ctrl+N` | New pane in current column |
-| `Ctrl+W` | Close active pane (press twice if unsaved) |
-| `Ctrl+L` | Toggle ghost line numbers |
-| `Ctrl+Q` | Exit (press twice if unsaved) |
-| `Alt+Arrows` | Move focus between panes and columns |
-| `Alt+Shift+Left/Right` | Move active pane to adjacent column |
-| `Alt+O` / `Ctrl+O` | Open file or directory under cursor |
-| `Alt+Enter` / `Ctrl+R` | Run command (`+Output`), `\|cmd`, `<cmd`, or `>cmd` |
-| `Alt+R` | Reload active file from disk |
-| `Alt+S` | Toggle syntax highlighting |
-| `Alt+T` | Toggle focus between pane tag and body |
-
-## Configuration
-
-`plain` reads `$XDG_CONFIG_HOME/plain/config` (default `~/.config/plain/config`) on startup and automatically reloads it on Linux via `inotify`:
-
-```ini
 line_numbers = false
 syntax = true
 auto_pairs = true
@@ -120,8 +78,11 @@ tab_width = 4
 scroll_lines = 3
 ```
 
-## Recovery & Sessions
+## Documentation
 
-- Crash-recovery drafts: `$XDG_STATE_HOME/plain/recovery/` (or `~/.local/state/plain/recovery/`, mode `0600`), automatically removed on normal save/close/exit.
-- Sessions (`--resume`, `Dump`, `Load`): `$XDG_STATE_HOME/plain/sessions/`.
-- See `man plain` (`plain.1`) for the full manual.
+- `plain --help` for a quick summary
+- `man 1 plain` (`plain.1`) for the full reference
+
+## License
+
+BSD 3-Clause. See [LICENSE](LICENSE).

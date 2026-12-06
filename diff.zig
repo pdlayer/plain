@@ -192,12 +192,21 @@ fn formatUnified(
             }
         }
 
-        try appendFmt(allocator, &out, "@@ -{d},{d} +{d},{d} @@\n", .{
-            first.old_idx + 1,
-            old_count,
-            first.new_idx + 1,
-            new_count,
-        });
+        const old_start: usize = if (old_count == 0) first.old_idx else first.old_idx + 1;
+        const new_start: usize = if (new_count == 0) first.new_idx else first.new_idx + 1;
+        try out.appendSlice(allocator, "@@ -");
+        if (old_count == 1) {
+            try appendFmt(allocator, &out, "{d}", .{old_start});
+        } else {
+            try appendFmt(allocator, &out, "{d},{d}", .{ old_start, old_count });
+        }
+        try out.appendSlice(allocator, " +");
+        if (new_count == 1) {
+            try appendFmt(allocator, &out, "{d}", .{new_start});
+        } else {
+            try appendFmt(allocator, &out, "{d},{d}", .{ new_start, new_count });
+        }
+        try out.appendSlice(allocator, " @@\n");
 
         for (edits[hunk_start..hunk_end]) |e| {
             switch (e.op) {
@@ -240,4 +249,13 @@ test "unifiedDiff produces clean unified hunk without external commands" {
     try std.testing.expect(std.mem.indexOf(u8, res, "--- disk\n+++ buffer\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, res, "-two\n+two modified\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, res, "+five\n") != null);
+
+    // Match GNU/POSIX diff -u headers on empty-file edge cases
+    const added = try unifiedDiff(std.testing.allocator, "disk", "buffer", "", "hello\nworld\n");
+    defer std.testing.allocator.free(added);
+    try std.testing.expectEqualStrings("--- disk\n+++ buffer\n@@ -0,0 +1,2 @@\n+hello\n+world\n", added);
+
+    const deleted = try unifiedDiff(std.testing.allocator, "disk", "buffer", "hello\n", "");
+    defer std.testing.allocator.free(deleted);
+    try std.testing.expectEqualStrings("--- disk\n+++ buffer\n@@ -1 +0,0 @@\n-hello\n", deleted);
 }

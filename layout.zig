@@ -77,6 +77,7 @@ pub const Pane = struct {
     weight: u32 = 100,
     warn_unsaved: bool = false,
     warn_external: bool = false,
+    external_notified: bool = false,
     warn_reload: bool = false,
     recovery_seq: u64 = 0,
     recovery_written: bool = false,

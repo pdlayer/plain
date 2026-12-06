@@ -235,6 +235,36 @@ pub const Editor = struct {
             if (self.autosave_ticks >= 8) {
                 self.autosave_ticks = 0;
                 self.flushRecoveryAll();
+                self.checkExternalFileChanges();
+            }
+        }
+    }
+
+    fn checkExternalFileChanges(self: *Editor) void {
+        for (self.layout.columns.items) |col| {
+            for (col.panes.items) |pane| {
+                const path = pane.filePath();
+                if (path.len == 0 or pane.body.is_dir or std.mem.startsWith(u8, path, "+")) continue;
+                if (!pane.body.changedOnDisk(self.io, path)) {
+                    pane.external_notified = false;
+                    continue;
+                }
+                if (!pane.body.isDirty()) {
+                    const old_cursor = pane.body.cursor;
+                    const old_scroll_y = pane.scroll_y;
+                    const w: u16 = if (pane.body_rect.w > 0) pane.body_rect.w else self.screen.width;
+                    pane.body.loadFromPathWidth(self.io, path, w) catch continue;
+                    pane.body.detectIndent(syntax.detectLanguage(path));
+                    pane.body.cursor = @min(old_cursor, pane.body.data.items.len);
+                    const max_scroll = if (pane.body.lineCount() > 1) pane.body.lineCount() - 1 else 0;
+                    pane.scroll_y = @min(old_scroll_y, max_scroll);
+                    pane.warn_external = false;
+                    pane.external_notified = false;
+                    self.setStatusFmt("Reloaded {s} (changed on disk)", .{path});
+                } else if (!pane.external_notified) {
+                    pane.external_notified = true;
+                    self.setStatusFmt("File changed on disk: {s} (Alt+R to reload, Save twice to overwrite)", .{path});
+                }
             }
         }
     }
@@ -1398,6 +1428,7 @@ pub const Editor = struct {
         self.pending_save = false;
         pane.warn_unsaved = false;
         pane.warn_external = false;
+        pane.external_notified = false;
         pane.warn_reload = false;
         self.setStatusFmt("Saved {s}", .{path});
         try self.runWatchIfActive();
@@ -1423,6 +1454,7 @@ pub const Editor = struct {
         self.removePaneRecovery(pane);
         pane.warn_unsaved = false;
         pane.warn_external = false;
+        pane.external_notified = false;
         pane.warn_reload = false;
         pane.ensureCursorVisible(self.show_lines);
         self.setStatusFmt("Reloaded {s}", .{path});
@@ -2309,7 +2341,10 @@ pub const Editor = struct {
         else
             0;
 
-        // Dirty marker on column 1 of tag
+        // Dirty / external-change marker on columns 0..1 of tag
+        if (pane.external_notified and r.w > 0) {
+            self.screen.putCell(r.x, r.y, '!', tag_style);
+        }
         const dirty_ch: u21 = if (pane.body.isDirty()) '*' else ' ';
         if (r.w > 1) self.screen.putCell(r.x + 1, r.y, dirty_ch, tag_style);
 
