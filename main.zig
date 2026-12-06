@@ -2,7 +2,7 @@ const std = @import("std");
 const posix = std.posix;
 const editor_mod = @import("editor.zig");
 
-const version_str = "plain 0.1.1\n";
+const version_str = "plain 0.1.2\n";
 const help_str =
     \\plain — minimal tiling TUI editor (micro-like controls, acme-like layout)
     \\
@@ -105,5 +105,6 @@ test {
     _ = @import("clipboard.zig");
     _ = @import("exec.zig");
     _ = @import("layout.zig");
+    _ = @import("recovery.zig");
     _ = @import("editor.zig");
 }

@@ -63,13 +63,19 @@ pub const Event = union(enum) {
     mouse: MouseEvent,
     paste: []const u8,
     resize: Size,
+    terminate,
     none,
 };
 
 var winch_flag = std.atomic.Value(bool).init(false);
+var term_flag = std.atomic.Value(bool).init(false);
 
 fn handleSigwinch(_: std.c.SIG) callconv(.c) void {
     winch_flag.store(true, .release);
+}
+
+fn handleSigterm(_: std.c.SIG) callconv(.c) void {
+    term_flag.store(true, .release);
 }
 
 pub const Terminal = struct {
@@ -153,6 +159,11 @@ pub const Terminal = struct {
         var sa = std.mem.zeroes(posix.Sigaction);
         sa.handler = .{ .handler = handleSigwinch };
         posix.sigaction(posix.SIG.WINCH, &sa, null);
+
+        var sa_term = std.mem.zeroes(posix.Sigaction);
+        sa_term.handler = .{ .handler = handleSigterm };
+        posix.sigaction(posix.SIG.TERM, &sa_term, null);
+        posix.sigaction(posix.SIG.HUP, &sa_term, null);
     }
 
     fn enterUi(self: *Terminal) !void {
@@ -176,6 +187,9 @@ pub const Terminal = struct {
     }
 
     pub fn pollEvent(self: *Terminal, timeout_ms: i32) !Event {
+        if (term_flag.swap(false, .acq_rel)) {
+            return .terminate;
+        }
         if (winch_flag.swap(false, .acq_rel)) {
             self.size = self.querySize();
             return .{ .resize = self.size };
@@ -193,6 +207,7 @@ pub const Terminal = struct {
 
         const wait_ms: i32 = if (self.in_buf.items.len > 0) 25 else timeout_ms;
         const ready = posix.poll(&pfds, wait_ms) catch {
+            if (term_flag.swap(false, .acq_rel)) return .terminate;
             if (winch_flag.swap(false, .acq_rel)) {
                 self.size = self.querySize();
                 return .{ .resize = self.size };
@@ -200,6 +215,7 @@ pub const Terminal = struct {
             return .none;
         };
 
+        if (term_flag.swap(false, .acq_rel)) return .terminate;
         if (winch_flag.swap(false, .acq_rel)) {
             self.size = self.querySize();
             return .{ .resize = self.size };

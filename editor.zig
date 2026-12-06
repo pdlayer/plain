@@ -5,6 +5,7 @@ const buffer_mod = @import("buffer.zig");
 const clipboard_mod = @import("clipboard.zig");
 const exec = @import("exec.zig");
 const layout_mod = @import("layout.zig");
+const recovery = @import("recovery.zig");
 
 const Screen = screen_mod.Screen;
 const Style = screen_mod.Style;
@@ -80,6 +81,7 @@ pub const Editor = struct {
     mouse_chord_fired: bool = false,
     pre_click_anchor: ?usize = null,
     pre_click_cursor: ?usize = null,
+    autosave_ticks: u32 = 0,
     status_msg: [256]u8 = undefined,
     status_len: usize = 0,
 
@@ -132,9 +134,7 @@ pub const Editor = struct {
                     try ed.layout.addColumn(path)
                 else
                     try ed.layout.addPaneToColumn(ed.layout.columns.items.len - 1, path);
-                pane.body.loadFromPath(io, path) catch |err| {
-                    ed.setStatusFmt("Open failed ({s}): {s}", .{ path, @errorName(err) });
-                };
+                ed.loadPaneWithRecovery(pane, path);
             }
             ed.layout.active_col = 0;
             ed.layout.active_pane = 0;
@@ -173,12 +173,75 @@ pub const Editor = struct {
             try self.render();
             const ev = try self.terminal.pollEvent(250);
             try self.handleEvent(ev);
+            self.autosave_ticks += 1;
+            if (self.autosave_ticks >= 8) {
+                self.autosave_ticks = 0;
+                self.flushRecoveryAll();
+            }
+        }
+    }
+
+    fn loadPaneWithRecovery(self: *Editor, pane: *Pane, path: []const u8) void {
+        pane.body.loadFromPath(self.io, path) catch |err| {
+            self.setStatusFmt("Open failed ({s}): {s}", .{ path, @errorName(err) });
+            return;
+        };
+        if (pane.body.is_dir) return;
+        if (recovery.readRecovery(self.allocator, self.io, path)) |rec_text| {
+            defer self.allocator.free(rec_text);
+            if (!std.mem.eql(u8, rec_text, pane.body.data.items)) {
+                const disk_mtime = pane.body.disk_mtime;
+                pane.body.setTextRaw(rec_text) catch return;
+                pane.body.disk_mtime = disk_mtime;
+                pane.body.saved_undo_depth = null; // mark dirty so user sees '*'
+                pane.recovery_seq = pane.body.edit_seq;
+                pane.recovery_written = true;
+                self.setStatusFmt("Recovered unsaved changes for {s} (Save to keep, Alt+R to discard)", .{path});
+            } else {
+                recovery.removeRecovery(self.allocator, path);
+            }
+        }
+    }
+
+    fn flushRecoveryAll(self: *Editor) void {
+        for (self.layout.columns.items) |col| {
+            for (col.panes.items) |pane| {
+                const path = pane.filePath();
+                if (path.len == 0 or pane.body.is_dir) continue;
+                if (pane.body.isDirty()) {
+                    if (!pane.recovery_written or pane.recovery_seq != pane.body.edit_seq) {
+                        recovery.writeRecovery(self.allocator, self.io, path, pane.body.data.items) catch continue;
+                        pane.recovery_seq = pane.body.edit_seq;
+                        pane.recovery_written = true;
+                    }
+                } else if (pane.recovery_written) {
+                    recovery.removeRecovery(self.allocator, path);
+                    pane.recovery_written = false;
+                }
+            }
+        }
+    }
+
+    fn clearRecoveryAll(self: *Editor) void {
+        for (self.layout.columns.items) |col| {
+            for (col.panes.items) |pane| {
+                const path = pane.filePath();
+                if (path.len > 0 and pane.recovery_written) {
+                    recovery.removeRecovery(self.allocator, path);
+                    pane.recovery_written = false;
+                }
+            }
         }
     }
 
     fn handleEvent(self: *Editor, ev: term.Event) !void {
         switch (ev) {
             .none => {},
+            .terminate => {
+                // Killed by SIGTERM/SIGHUP: flush unsaved buffers to recovery and exit cleanly
+                self.flushRecoveryAll();
+                self.running = false;
+            },
             .resize => |sz| {
                 try self.screen.resize(sz.cols, sz.rows);
             },
@@ -992,6 +1055,7 @@ pub const Editor = struct {
             self.setStatus("Unsaved changes — press Exit / Ctrl+Q again to quit");
             return;
         }
+        self.clearRecoveryAll();
         self.running = false;
     }
 
@@ -1002,6 +1066,8 @@ pub const Editor = struct {
             self.setStatus("Unsaved changes — press X / Ctrl+W again to close");
             return;
         }
+        const path = pane.filePath();
+        if (path.len > 0) recovery.removeRecovery(self.allocator, path);
         _ = self.layout.closePane(self.layout.active_col, self.layout.active_pane);
         if (self.layout.columns.items.len == 0) {
             self.running = false;
@@ -1029,6 +1095,8 @@ pub const Editor = struct {
             self.setStatusFmt("Save failed ({s}): {s}", .{ path, @errorName(err) });
             return;
         };
+        recovery.removeRecovery(self.allocator, path);
+        pane.recovery_written = false;
         self.pending_save = false;
         pane.warn_unsaved = false;
         pane.warn_external = false;
@@ -1052,6 +1120,8 @@ pub const Editor = struct {
             self.setStatusFmt("Reload failed ({s}): {s}", .{ path, @errorName(err) });
             return;
         };
+        recovery.removeRecovery(self.allocator, path);
+        pane.recovery_written = false;
         pane.warn_unsaved = false;
         pane.warn_external = false;
         pane.warn_reload = false;
@@ -1074,6 +1144,8 @@ pub const Editor = struct {
                     skipped += 1;
                     continue;
                 };
+                recovery.removeRecovery(self.allocator, path);
+                pane.recovery_written = false;
                 pane.warn_unsaved = false;
                 saved += 1;
             }
@@ -1271,10 +1343,7 @@ pub const Editor = struct {
             else
                 0;
             const p = try self.layout.addPaneToColumn(target_col, open_path);
-            p.body.loadFromPath(self.io, open_path) catch |err| {
-                self.setStatusFmt("Open failed ({s}): {s}", .{ open_path, @errorName(err) });
-                return;
-            };
+            self.loadPaneWithRecovery(p, open_path);
             break :blk p;
         };
 

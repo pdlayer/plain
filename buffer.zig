@@ -55,6 +55,7 @@ pub const Buffer = struct {
     saved_undo_depth: ?usize = 0,
     is_dir: bool = false,
     disk_mtime: ?Mtime = null,
+    edit_seq: u64 = 0,
     next_group_id: u32 = 1,
     active_group_id: ?u32 = null,
     undo_break: bool = true,
@@ -209,6 +210,7 @@ pub const Buffer = struct {
 
     fn applyInsertRaw(self: *Buffer, pos: usize, text: []const u8) !void {
         try self.data.insertSlice(self.allocator, pos, text);
+        self.edit_seq +%= 1;
         try self.rebuildLineIndex();
     }
 
@@ -219,6 +221,7 @@ pub const Buffer = struct {
             std.mem.copyForwards(u8, self.data.items[start .. start + remain], self.data.items[end..]);
         }
         self.data.items.len -= (end - start);
+        self.edit_seq +%= 1;
         try self.rebuildLineIndex();
     }
 
