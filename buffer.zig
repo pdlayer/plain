@@ -1,6 +1,10 @@
 const std = @import("std");
 const screen_mod = @import("screen.zig");
 
+extern "c" fn realpath(path: [*:0]const u8, resolved_path: [*]u8) ?[*:0]u8;
+extern "c" fn fsync(fd: c_int) c_int;
+extern "c" fn fchmod(fd: c_int, mode: std.c.mode_t) c_int;
+
 pub const Mtime = struct {
     nanoseconds: i96,
 
@@ -1006,15 +1010,101 @@ pub const Buffer = struct {
 
     pub fn saveToPath(self: *Buffer, io: std.Io, path: []const u8) !void {
         const cwd = std.Io.Dir.cwd();
-        const file = try cwd.createFile(io, path, .{ .truncate = true });
-        defer file.close(io);
-        var buf: [8192]u8 = undefined;
-        var writer = file.writer(io, &buf);
-        try writer.interface.writeAll(self.data.items);
-        try writer.interface.flush();
+
+        // If target is a symlink to an existing file, write to its resolved target
+        // so atomic rename updates the target instead of replacing the symlink.
+        var target_owned: ?[]u8 = null;
+        defer if (target_owned) |t| self.allocator.free(t);
+        const target_path: []const u8 = blk: {
+            const path_z = try self.allocator.allocSentinel(u8, path.len, 0);
+            defer self.allocator.free(path_z);
+            @memcpy(path_z[0..path.len], path);
+            var resolved_buf: [4096]u8 = undefined;
+            if (realpath(path_z.ptr, &resolved_buf)) |res_ptr| {
+                target_owned = try self.allocator.dupe(u8, std.mem.span(res_ptr));
+                break :blk target_owned.?;
+            }
+            break :blk path;
+        };
+
+        // Preserve existing file mode if the file already exists
+        const existing_mode: ?std.c.mode_t = blk: {
+            const st = cwd.statFile(io, target_path, .{}) catch break :blk null;
+            break :blk @intCast(@intFromEnum(st.permissions));
+        };
+
+        const pid = std.c.getpid();
+        const slash = std.mem.lastIndexOfScalar(u8, target_path, '/');
+        const parent_dir: []const u8 = if (slash) |s| (if (s == 0) "/" else target_path[0..s]) else ".";
+        const tmp_path = if (slash) |s|
+            try std.fmt.allocPrint(self.allocator, "{s}/.{s}.plain.tmp.{d}", .{
+                if (s == 0) "" else target_path[0..s],
+                target_path[s + 1 ..],
+                pid,
+            })
+        else
+            try std.fmt.allocPrint(self.allocator, ".{s}.plain.tmp.{d}", .{ target_path, pid });
+        defer self.allocator.free(tmp_path);
+
+        const tmp_z = try self.allocator.allocSentinel(u8, tmp_path.len, 0);
+        defer self.allocator.free(tmp_z);
+        @memcpy(tmp_z[0..tmp_path.len], tmp_path);
+
+        const target_z = try self.allocator.allocSentinel(u8, target_path.len, 0);
+        defer self.allocator.free(target_z);
+        @memcpy(target_z[0..target_path.len], target_path);
+
+        // Create temp file with 0600 (or 0666&~umask for brand-new files) to avoid
+        // any TOCTOU window exposing restricted files like 0600 .env / ssh configs.
+        _ = std.c.unlink(tmp_z.ptr);
+        const create_mode: std.c.mode_t = if (existing_mode != null) 0o600 else 0o666;
+        const fd = std.c.open(
+            tmp_z.ptr,
+            .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .CLOEXEC = true },
+            create_mode,
+        );
+        if (fd < 0) return error.OpenFailed;
+        var closed = false;
+        errdefer {
+            if (!closed) _ = std.c.close(fd);
+            _ = std.c.unlink(tmp_z.ptr);
+        }
+
+        if (existing_mode) |m| {
+            _ = fchmod(fd, m & 0o7777);
+        }
+
+        var written: usize = 0;
+        while (written < self.data.items.len) {
+            const n = std.c.write(fd, self.data.items.ptr + written, self.data.items.len - written);
+            if (n <= 0) return error.WriteFailed;
+            written += @intCast(n);
+        }
+
+        if (fsync(fd) != 0) return error.FsyncFailed;
+        _ = std.c.close(fd);
+        closed = true;
+
+        if (std.c.rename(tmp_z.ptr, target_z.ptr) != 0) {
+            _ = std.c.unlink(tmp_z.ptr);
+            return error.RenameFailed;
+        }
+
+        // Best-effort fsync of parent directory so the rename is durable
+        const dir_z = self.allocator.allocSentinel(u8, parent_dir.len, 0) catch null;
+        if (dir_z) |dz| {
+            defer self.allocator.free(dz);
+            @memcpy(dz[0..parent_dir.len], parent_dir);
+            const dfd = std.c.open(dz.ptr, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, @as(std.c.mode_t, 0));
+            if (dfd >= 0) {
+                _ = fsync(dfd);
+                _ = std.c.close(dfd);
+            }
+        }
+
         self.is_dir = false;
         self.markSaved();
-        self.disk_mtime = queryFileMtime(io, path);
+        self.disk_mtime = queryFileMtime(io, target_path);
     }
 };
 

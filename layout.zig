@@ -48,6 +48,7 @@ pub const Pane = struct {
     warn_reload: bool = false,
     recovery_seq: u64 = 0,
     recovery_written: bool = false,
+    recovery_path: ?[]u8 = null,
     rect: Rect = .{},
     tag_rect: Rect = .{},
     body_rect: Rect = .{},
@@ -71,9 +72,27 @@ pub const Pane = struct {
     }
 
     pub fn destroy(self: *Pane) void {
+        if (self.recovery_path) |rp| self.allocator.free(rp);
         self.tag.deinit();
         self.body.deinit();
         self.allocator.destroy(self);
+    }
+
+    pub fn setRecoveryPath(self: *Pane, path: []const u8) void {
+        if (self.recovery_path) |rp| {
+            if (std.mem.eql(u8, rp, path)) return;
+            self.allocator.free(rp);
+            self.recovery_path = null;
+        }
+        self.recovery_path = self.allocator.dupe(u8, path) catch null;
+    }
+
+    pub fn clearRecoveryPath(self: *Pane) void {
+        if (self.recovery_path) |rp| {
+            self.allocator.free(rp);
+            self.recovery_path = null;
+        }
+        self.recovery_written = false;
     }
 
     /// First whitespace-delimited token in the editable tag is treated as the file path.

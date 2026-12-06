@@ -187,20 +187,46 @@ pub const Editor = struct {
             return;
         };
         if (pane.body.is_dir) return;
-        if (recovery.readRecovery(self.allocator, self.io, path)) |rec_text| {
-            defer self.allocator.free(rec_text);
-            if (!std.mem.eql(u8, rec_text, pane.body.data.items)) {
+        if (recovery.readRecovery(self.allocator, self.io, path)) |rec_val| {
+            var rec = rec_val;
+            defer rec.deinit(self.allocator);
+            if (!std.mem.eql(u8, rec.content, pane.body.data.items)) {
                 const disk_mtime = pane.body.disk_mtime;
-                pane.body.setTextRaw(rec_text) catch return;
-                pane.body.disk_mtime = disk_mtime;
+                const disk_changed = if (rec.base_mtime) |bm|
+                    (if (disk_mtime) |dm| !bm.eql(dm) else true)
+                else
+                    false;
+
+                pane.body.setTextRaw(rec.content) catch return;
                 pane.body.saved_undo_depth = null; // mark dirty so user sees '*'
                 pane.recovery_seq = pane.body.edit_seq;
                 pane.recovery_written = true;
-                self.setStatusFmt("Recovered unsaved changes for {s} (Save to keep, Alt+R to discard)", .{path});
+                pane.setRecoveryPath(path);
+
+                if (disk_changed) {
+                    // Keep base_mtime so actionSaveActive catches the mismatch and warns before overwriting
+                    pane.body.disk_mtime = rec.base_mtime;
+                    pane.warn_external = false;
+                    self.setStatusFmt("Recovered draft for {s}, BUT file changed on disk! (Save twice to overwrite, Alt+R for disk)", .{path});
+                } else {
+                    pane.body.disk_mtime = disk_mtime;
+                    self.setStatusFmt("Recovered unsaved changes for {s} (Save to keep, Alt+R to discard)", .{path});
+                }
             } else {
                 recovery.removeRecovery(self.allocator, path);
             }
         }
+    }
+
+    fn removePaneRecovery(self: *Editor, pane: *Pane) void {
+        if (pane.recovery_path) |rp| {
+            recovery.removeRecovery(self.allocator, rp);
+        }
+        const cur_path = pane.filePath();
+        if (cur_path.len > 0) {
+            recovery.removeRecovery(self.allocator, cur_path);
+        }
+        pane.clearRecoveryPath();
     }
 
     fn flushRecoveryAll(self: *Editor) void {
@@ -209,14 +235,24 @@ pub const Editor = struct {
                 const path = pane.filePath();
                 if (path.len == 0 or pane.body.is_dir) continue;
                 if (pane.body.isDirty()) {
-                    if (!pane.recovery_written or pane.recovery_seq != pane.body.edit_seq) {
-                        recovery.writeRecovery(self.allocator, self.io, path, pane.body.data.items) catch continue;
+                    const path_changed = if (pane.recovery_path) |rp| !std.mem.eql(u8, rp, path) else false;
+                    if (!pane.recovery_written or pane.recovery_seq != pane.body.edit_seq or path_changed) {
+                        if (path_changed) {
+                            if (pane.recovery_path) |rp| recovery.removeRecovery(self.allocator, rp);
+                        }
+                        recovery.writeRecovery(
+                            self.allocator,
+                            self.io,
+                            path,
+                            pane.body.data.items,
+                            pane.body.disk_mtime,
+                        ) catch continue;
                         pane.recovery_seq = pane.body.edit_seq;
                         pane.recovery_written = true;
+                        pane.setRecoveryPath(path);
                     }
                 } else if (pane.recovery_written) {
-                    recovery.removeRecovery(self.allocator, path);
-                    pane.recovery_written = false;
+                    self.removePaneRecovery(pane);
                 }
             }
         }
@@ -225,10 +261,8 @@ pub const Editor = struct {
     fn clearRecoveryAll(self: *Editor) void {
         for (self.layout.columns.items) |col| {
             for (col.panes.items) |pane| {
-                const path = pane.filePath();
-                if (path.len > 0 and pane.recovery_written) {
-                    recovery.removeRecovery(self.allocator, path);
-                    pane.recovery_written = false;
+                if (pane.recovery_written or pane.recovery_path != null) {
+                    self.removePaneRecovery(pane);
                 }
             }
         }
@@ -738,11 +772,8 @@ pub const Editor = struct {
                                     self.focus = .body;
                                     self.setStatusFmt("Path set to {s} (Ctrl+S to save)", .{path});
                                 } else {
-                                    pane.body.loadFromPath(self.io, path) catch |err| {
-                                        self.setStatusFmt("Load failed: {s}", .{@errorName(err)});
-                                    };
+                                    self.loadPaneWithRecovery(pane, path);
                                     self.focus = .body;
-                                    self.setStatusFmt("Loaded {s}", .{path});
                                 }
                             } else {
                                 self.focus = .body;
@@ -1066,8 +1097,7 @@ pub const Editor = struct {
             self.setStatus("Unsaved changes — press X / Ctrl+W again to close");
             return;
         }
-        const path = pane.filePath();
-        if (path.len > 0) recovery.removeRecovery(self.allocator, path);
+        self.removePaneRecovery(pane);
         _ = self.layout.closePane(self.layout.active_col, self.layout.active_pane);
         if (self.layout.columns.items.len == 0) {
             self.running = false;
@@ -1095,8 +1125,7 @@ pub const Editor = struct {
             self.setStatusFmt("Save failed ({s}): {s}", .{ path, @errorName(err) });
             return;
         };
-        recovery.removeRecovery(self.allocator, path);
-        pane.recovery_written = false;
+        self.removePaneRecovery(pane);
         self.pending_save = false;
         pane.warn_unsaved = false;
         pane.warn_external = false;
@@ -1120,8 +1149,7 @@ pub const Editor = struct {
             self.setStatusFmt("Reload failed ({s}): {s}", .{ path, @errorName(err) });
             return;
         };
-        recovery.removeRecovery(self.allocator, path);
-        pane.recovery_written = false;
+        self.removePaneRecovery(pane);
         pane.warn_unsaved = false;
         pane.warn_external = false;
         pane.warn_reload = false;
@@ -1140,13 +1168,18 @@ pub const Editor = struct {
                     skipped += 1;
                     continue;
                 }
+                if (pane.body.changedOnDisk(self.io, path)) {
+                    skipped += 1;
+                    continue;
+                }
                 pane.body.saveToPath(self.io, path) catch {
                     skipped += 1;
                     continue;
                 };
-                recovery.removeRecovery(self.allocator, path);
-                pane.recovery_written = false;
+                self.removePaneRecovery(pane);
                 pane.warn_unsaved = false;
+                pane.warn_external = false;
+                pane.warn_reload = false;
                 saved += 1;
             }
         }
