@@ -19,10 +19,10 @@ jobs:
       - name: Run unit tests (x86_64-linux-musl)
         run: zig build test -Dtarget=x86_64-linux-musl
 
-      - name: Build static ReleaseSmall binaries (x86_64 + aarch64)
+      - name: Build static ReleaseSafe binaries (x86_64 + aarch64)
         run: |
-          zig build -Dtarget=aarch64-linux-musl -Doptimize=ReleaseSmall
-          zig build -Dtarget=x86_64-linux-musl -Doptimize=ReleaseSmall
+          zig build -Dtarget=aarch64-linux-musl -Doptimize=ReleaseSafe
+          zig build -Dtarget=x86_64-linux-musl -Doptimize=ReleaseSafe
 
       - name: Smoke test binary
         run: |
@@ -41,8 +41,8 @@ jobs:
       - name: Run unit tests (native macOS)
         run: zig build test
 
-      - name: Build ReleaseSmall binary
-        run: zig build -Doptimize=ReleaseSmall
+      - name: Build ReleaseSafe binary
+        run: zig build -Doptimize=ReleaseSafe
 
       - name: Smoke test binary
         run: |
@@ -60,8 +60,8 @@ jobs:
 
       - name: Cross-build FreeBSD binaries and test runner
         run: |
-          zig build -Dtarget=aarch64-freebsd -Doptimize=ReleaseSmall
-          zig build -Dtarget=x86_64-freebsd -Doptimize=ReleaseSmall
+          zig build -Dtarget=aarch64-freebsd -Doptimize=ReleaseSafe
+          zig build -Dtarget=x86_64-freebsd -Doptimize=ReleaseSafe
           zig test --test-no-exec -target x86_64-freebsd -lc -femit-bin=zig-out/bin/plain-test main.zig
 
       - name: Run unit tests and smoke test on FreeBSD VM
