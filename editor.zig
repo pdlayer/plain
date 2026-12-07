@@ -1160,10 +1160,7 @@ pub const Editor = struct {
                 if (me.button == .middle) self.mouse_middle_down = true;
                 if (me.button == .right) self.mouse_right_down = true;
 
-                // Order-independent mouse chords:
-                //   LMB + RMB -> Save
-                //   LMB + MMB -> Cut
-                //   RMB + MMB -> Paste
+                // Mouse chords: LMB+RMB = Save, LMB+MMB = Cut, RMB+MMB = Paste.
                 if (self.mouse_left_down and self.mouse_right_down) {
                     self.mouse_chord_fired = true;
                     self.drag = .none;
@@ -1193,13 +1190,11 @@ pub const Editor = struct {
                     return;
                 }
 
-                // Global bar on row 0
                 if (me.y == 0 and me.button == .left) {
                     try self.handleGlobalBarClick(me.x);
                     return;
                 }
 
-                // Column separator drag
                 if (me.button == .left) {
                     if (self.layout.columnSeparatorAt(me.x, me.y)) |sep_idx| {
                         self.drag = .{ .resize_col = sep_idx };
@@ -1211,7 +1206,6 @@ pub const Editor = struct {
                 self.switchActivePane(hit.col, hit.pane);
                 const pane = self.layout.columns.items[hit.col].panes.items[hit.pane];
 
-                // Tag bar click
                 if (me.y == pane.tag_rect.y) {
                     if (me.button == .left) {
                         if (hitPaneButton(pane, me.x)) |btn| {
@@ -1916,36 +1910,14 @@ pub const Editor = struct {
             return;
         }
 
-        // Read on-disk file directly in Zig (zero external processes)
-        var disk_data = std.ArrayList(u8).empty;
-        defer disk_data.deinit(self.allocator);
-
-        if (std.Io.Dir.cwd().openFile(self.io, path, .{})) |file_val| {
-            var file = file_val;
-            defer file.close(self.io);
-            var buf: [8192]u8 = undefined;
-            var reader = file.reader(self.io, &buf);
-            while (true) {
-                const chunk = reader.interface.take(4096) catch |err| switch (err) {
-                    error.EndOfStream => {
-                        const rem = reader.interface.buffered();
-                        if (rem.len > 0) {
-                            try disk_data.appendSlice(self.allocator, rem);
-                            reader.interface.toss(rem.len);
-                        }
-                        break;
-                    },
-                    else => break,
-                };
-                try disk_data.appendSlice(self.allocator, chunk);
-            }
-        } else |_| {}
+        const disk_data: ?[]u8 = std.Io.Dir.cwd().readFileAlloc(self.io, path, self.allocator, .limited(64 * 1024 * 1024)) catch null;
+        defer if (disk_data) |d| self.allocator.free(d);
 
         const diff_text = try diff_mod.unifiedDiff(
             self.allocator,
             path,
             "buffer",
-            disk_data.items,
+            disk_data orelse "",
             pane.body.data.items,
         );
         defer self.allocator.free(diff_text);
@@ -2013,35 +1985,15 @@ pub const Editor = struct {
         const st = cwd.statFile(self.io, file_path, .{}) catch return;
         if (st.size == 0 or st.size > 4 * 1024 * 1024) return;
 
-        const file = cwd.openFile(self.io, file_path, .{}) catch return;
-        defer file.close(self.io);
+        const data = cwd.readFileAlloc(self.io, file_path, self.allocator, .limited(4 * 1024 * 1024)) catch return;
+        defer self.allocator.free(data);
 
-        var content = std.ArrayList(u8).empty;
-        defer content.deinit(self.allocator);
-        var buf: [8192]u8 = undefined;
-        var reader = file.reader(self.io, &buf);
-        while (true) {
-            const chunk = reader.interface.take(4096) catch |err| switch (err) {
-                error.EndOfStream => {
-                    const rem = reader.interface.buffered();
-                    if (rem.len > 0) {
-                        try content.appendSlice(self.allocator, rem);
-                        reader.interface.toss(rem.len);
-                    }
-                    break;
-                },
-                else => return,
-            };
-            try content.appendSlice(self.allocator, chunk);
-        }
-
-        // Skip binary files (NUL byte in prefix)
-        const probe_len = @min(content.items.len, 512);
-        if (std.mem.indexOfScalar(u8, content.items[0..probe_len], 0) != null) return;
+        // Skip binary files (NUL byte in prefix).
+        const probe_len = @min(data.len, 512);
+        if (std.mem.indexOfScalar(u8, data[0..probe_len], 0) != null) return;
 
         var line_num: usize = 1;
         var line_start: usize = 0;
-        const data = content.items;
         while (line_start <= data.len and matches.* < 2000 and out.items.len < 2 * 1024 * 1024) {
             const nl = std.mem.indexOfScalarPos(u8, data, line_start, '\n');
             const line_end = nl orelse data.len;
@@ -2446,8 +2398,7 @@ pub const Editor = struct {
             const start_in_line = buffer_mod.utf8ColToByte(line, pane.scroll_x);
             const slice = line[start_in_line..];
 
-            // For normal lines (<= 4 KiB) highlight from column 0; for huge minified lines,
-            // highlight only the visible horizontal window so rendering stays O(screen_width).
+            // Highlight from col 0 for normal lines (<= 4 KiB), or only the visible window for huge lines.
             var tok_base: usize = 0;
             var tok_len: usize = 0;
             if (lang != .none) {

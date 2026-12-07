@@ -147,8 +147,8 @@ pub const Terminal = struct {
         raw.lflag.IEXTEN = false;
         raw.lflag.ISIG = false;
 
-        raw.cc[@intFromEnum(posix.V.MIN)] = 0;
-        raw.cc[@intFromEnum(posix.V.TIME)] = 0;
+        raw.cc[@backingInt(posix.V.MIN)] = 0;
+        raw.cc[@backingInt(posix.V.TIME)] = 0;
 
         try posix.tcsetattr(self.tty_fd, .FLUSH, raw);
         self.raw_enabled = true;
@@ -431,8 +431,7 @@ pub const Terminal = struct {
             return ev orelse .none;
         }
 
-        // Parse semicolon-separated parameters, supporting colon-separated Kitty subparameters
-        // e.g. CSI codepoint:shifted:base_layout ; modifiers:event_type u
+        // Parse semicolon-separated CSI params (including Kitty colon subparams).
         var nums: [4]u32 = .{ 0, 0, 0, 0 };
         var sub0: [3]u32 = .{ 0, 0, 0 };
         var count: usize = 0;
@@ -528,8 +527,7 @@ pub const Terminal = struct {
     }
 };
 
-/// Normalizes a shortcut key codepoint to lowercase ASCII physical QWERTY key
-/// so Ctrl/Alt bindings work under Caps Lock and non-Latin layouts (e.g. Russian JCUKEN).
+/// Maps a shortcut codepoint to lowercase ASCII QWERTY (Caps Lock / Russian JCUKEN).
 fn normalizeShortcutCp(cp: u21) u21 {
     if (cp >= 'A' and cp <= 'Z') return cp + ('a' - 'A');
     return switch (cp) {

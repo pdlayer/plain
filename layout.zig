@@ -154,8 +154,7 @@ pub const Pane = struct {
         return trimmed;
     }
 
-    /// Any text after the first token in the tag can be run directly as a shell command.
-    /// If the tag itself starts with a built-in command or '|', '<', '>', returns the whole tag.
+    /// Returns the shell/built-in command portion of the editable tag.
     pub fn tagCommand(self: *const Pane) []const u8 {
         const trimmed = std.mem.trim(u8, self.tag.data.items, " \t\r\n");
         if (trimmed.len == 0) return "";

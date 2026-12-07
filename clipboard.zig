@@ -19,10 +19,8 @@ pub const Clipboard = struct {
         self.internal.clearRetainingCapacity();
         try self.internal.appendSlice(self.allocator, text);
 
-        // 1. Always emit OSC 52 so copy works over SSH and in modern terminals
         try emitOsc52(self.allocator, text);
 
-        // 2. Best-effort sync to macOS / Wayland / X11 clipboard utilities
         if (comptime builtin.os.tag == .macos) {
             if (exec.writeStdinToCommand(&.{"pbcopy"}, text)) return;
         }

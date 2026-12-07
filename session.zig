@@ -1,6 +1,5 @@
 const std = @import("std");
 const layout_mod = @import("layout.zig");
-const recovery = @import("recovery.zig");
 
 pub const SessionPane = struct {
     col: usize,
@@ -27,12 +26,7 @@ pub fn defaultSessionPath(allocator: std.mem.Allocator) ![]u8 {
 
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(cwd, &digest, .{});
-    var hex: [32]u8 = undefined;
-    const alphabet = "0123456789abcdef";
-    for (digest[0..16], 0..) |b, i| {
-        hex[i * 2] = alphabet[b >> 4];
-        hex[i * 2 + 1] = alphabet[b & 0x0f];
-    }
+    const hex = std.fmt.bytesToHex(digest[0..16], .lower);
     return std.fmt.allocPrint(allocator, "{s}/{s}.session", .{ state_dir, hex });
 }
 
@@ -80,34 +74,12 @@ pub fn dumpSession(allocator: std.mem.Allocator, io: std.Io, path: []const u8, l
 
     const file = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = true });
     defer file.close(io);
-    var buf: [4096]u8 = undefined;
-    var writer = file.writer(io, &buf);
-    try writer.interface.writeAll(out.items);
-    try writer.interface.flush();
+    try file.writeStreamingAll(io, out.items);
 }
 
 pub fn loadSession(allocator: std.mem.Allocator, io: std.Io, path: []const u8) ![]SessionPane {
-    const file = try std.Io.Dir.cwd().openFile(io, path, .{});
-    defer file.close(io);
-
-    var raw = std.ArrayList(u8).empty;
-    defer raw.deinit(allocator);
-    var buf: [4096]u8 = undefined;
-    var reader = file.reader(io, &buf);
-    while (true) {
-        const chunk = reader.interface.take(2048) catch |err| switch (err) {
-            error.EndOfStream => {
-                const rem = reader.interface.buffered();
-                if (rem.len > 0) {
-                    try raw.appendSlice(allocator, rem);
-                    reader.interface.toss(rem.len);
-                }
-                break;
-            },
-            else => return err,
-        };
-        try raw.appendSlice(allocator, chunk);
-    }
+    const raw = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(4 * 1024 * 1024));
+    defer allocator.free(raw);
 
     var panes = std.ArrayList(SessionPane).empty;
     errdefer {
@@ -115,7 +87,7 @@ pub fn loadSession(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !
         panes.deinit(allocator);
     }
 
-    var it = std.mem.splitScalar(u8, raw.items, '\n');
+    var it = std.mem.splitScalar(u8, raw, '\n');
     const magic = it.next() orelse return error.InvalidSession;
     if (!std.mem.eql(u8, magic, "PLAINSES1")) return error.InvalidSession;
 

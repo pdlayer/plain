@@ -2,7 +2,7 @@ const std = @import("std");
 const posix = std.posix;
 const editor_mod = @import("editor.zig");
 
-const version_str = "plain 0.5.2\n";
+const version_str = "plain 0.5.3\n";
 const help_str =
     \\plain — minimal tiling TUI editor (micro-like controls, acme-like layout)
     \\
@@ -74,11 +74,11 @@ pub fn main(init: std.process.Init) !void {
 
     while (args_it.next()) |arg| {
         if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
-            try writeFileAll(init.io, std.Io.File.stdout(), help_str);
+            try std.Io.File.stdout().writeStreamingAll(init.io, help_str);
             return;
         }
         if (std.mem.eql(u8, arg, "-v") or std.mem.eql(u8, arg, "--version")) {
-            try writeFileAll(init.io, std.Io.File.stdout(), version_str);
+            try std.Io.File.stdout().writeStreamingAll(init.io, version_str);
             return;
         }
         if (std.mem.eql(u8, arg, "-r") or std.mem.eql(u8, arg, "--resume")) {
@@ -111,13 +111,6 @@ fn readAllStdin(allocator: std.mem.Allocator, max_bytes: usize) ![]u8 {
         try out.appendSlice(allocator, buf[0..take]);
     }
     return out.toOwnedSlice(allocator);
-}
-
-fn writeFileAll(io: std.Io, file: std.Io.File, data: []const u8) !void {
-    var buf: [4096]u8 = undefined;
-    var writer = file.writer(io, &buf);
-    try writer.interface.writeAll(data);
-    try writer.interface.flush();
 }
 
 test {

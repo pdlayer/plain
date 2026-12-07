@@ -10,34 +10,22 @@ pub const FileTarget = struct {
 };
 
 pub fn parseFileTarget(token: []const u8) FileTarget {
-    var trimmed = std.mem.trim(u8, token, " \t\r\n");
+    const trimmed = std.mem.trimEnd(u8, std.mem.trim(u8, token, " \t\r\n"), ":");
     if (trimmed.len == 0) return .{ .path = "" };
 
-    while (trimmed.len > 0 and trimmed[trimmed.len - 1] == ':') {
-        trimmed = trimmed[0 .. trimmed.len - 1];
-    }
-
-    // Parse left-to-right so rg/grep lines like "src/main.zig:42:7:const" work too
-    if (std.mem.indexOfScalar(u8, trimmed, ':')) |c1| {
-        const path = trimmed[0..c1];
-        const rest1 = trimmed[c1 + 1 ..];
-        const c2 = std.mem.indexOfScalar(u8, rest1, ':');
-        const line_str = if (c2) |idx| rest1[0..idx] else rest1;
+    // Parse left-to-right so grep/rg lines like "src/main.zig:42:7:const" work.
+    if (std.mem.cutScalar(u8, trimmed, ':')) |first| {
+        const path, const rest1 = first;
+        const line_str, const rest2 = if (std.mem.cutScalar(u8, rest1, ':')) |p| .{ p[0], @as(?[]const u8, p[1]) } else .{ rest1, null };
         if (std.fmt.parseInt(usize, line_str, 10)) |line_num| {
             var col_opt: ?usize = null;
-            if (c2) |idx| {
-                const rest2 = rest1[idx + 1 ..];
-                const c3 = std.mem.indexOfScalar(u8, rest2, ':');
-                const col_str = if (c3) |idx3| rest2[0..idx3] else rest2;
+            if (rest2) |r2| {
+                const col_str = if (std.mem.cutScalar(u8, r2, ':')) |p| p[0] else r2;
                 if (std.fmt.parseInt(usize, col_str, 10)) |col_num| {
-                    col_opt = if (col_num > 0) col_num - 1 else 0;
+                    col_opt = col_num -| 1;
                 } else |_| {}
             }
-            return .{
-                .path = path,
-                .line = if (line_num > 0) line_num - 1 else 0,
-                .col = col_opt,
-            };
+            return .{ .path = path, .line = line_num -| 1, .col = col_opt };
         } else |_| {}
     }
 
@@ -45,9 +33,8 @@ pub fn parseFileTarget(token: []const u8) FileTarget {
 }
 
 pub fn runShellCommand(allocator: std.mem.Allocator, cmd: []const u8, max_bytes: usize) ![]u8 {
-    const cmd_z = try allocator.allocSentinel(u8, cmd.len, 0);
+    const cmd_z = try allocator.dupeSentinel(u8, cmd, 0);
     defer allocator.free(cmd_z);
-    @memcpy(cmd_z[0..cmd.len], cmd);
 
     var pipefd: [2]c_int = undefined;
     if (std.c.pipe(&pipefd) != 0) return error.PipeFailed;
@@ -60,7 +47,6 @@ pub fn runShellCommand(allocator: std.mem.Allocator, cmd: []const u8, max_bytes:
     }
 
     if (pid == 0) {
-        // Child
         _ = std.c.close(pipefd[0]);
         _ = std.c.dup2(pipefd[1], posix.STDOUT_FILENO);
         _ = std.c.dup2(pipefd[1], posix.STDERR_FILENO);
@@ -72,17 +58,11 @@ pub fn runShellCommand(allocator: std.mem.Allocator, cmd: []const u8, max_bytes:
             _ = std.c.close(devnull);
         }
 
-        var argv = [_:null]?[*:0]const u8{
-            "/bin/sh",
-            "-c",
-            cmd_z.ptr,
-            null,
-        };
+        var argv = [_:null]?[*:0]const u8{ "/bin/sh", "-c", cmd_z.ptr, null };
         _ = execvp("/bin/sh", &argv);
         std.c._exit(127);
     }
 
-    // Parent
     _ = std.c.close(pipefd[1]);
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(allocator);
@@ -113,9 +93,8 @@ pub fn runShellWithStdin(
     stdin_data: []const u8,
     max_bytes: usize,
 ) !PipeResult {
-    const cmd_z = try allocator.allocSentinel(u8, cmd.len, 0);
+    const cmd_z = try allocator.dupeSentinel(u8, cmd, 0);
     defer allocator.free(cmd_z);
-    @memcpy(cmd_z[0..cmd.len], cmd);
 
     var in_pipe: [2]c_int = undefined;
     var out_pipe: [2]c_int = undefined;
@@ -232,7 +211,8 @@ pub fn runShellWithStdin(
 
     var status: c_int = 0;
     _ = std.c.waitpid(pid, &status, 0);
-    const exit_code: i32 = if ((status & 0x7f) == 0) (status >> 8) & 0xff else 1;
+    const wstatus: u32 = @bitCast(status);
+    const exit_code: i32 = if (posix.W.IFEXITED(wstatus)) posix.W.EXITSTATUS(wstatus) else 1;
 
     return .{
         .output = try out.toOwnedSlice(allocator),
@@ -246,6 +226,21 @@ fn setNonBlocking(fd: c_int) void {
         const nonblock: c_int = @bitCast(posix.O{ .NONBLOCK = true });
         _ = std.c.fcntl(fd, posix.F.SETFL, flags | nonblock);
     }
+}
+
+fn execArgv(argv_slices: []const []const u8) noreturn {
+    var argv_buf: [16:null]?[*:0]const u8 = @splat(null);
+    var storage: [512]u8 = undefined;
+    var offset: usize = 0;
+    for (argv_slices, 0..) |arg, idx| {
+        if (idx >= 15 or offset + arg.len + 1 > storage.len) std.c._exit(127);
+        @memcpy(storage[offset .. offset + arg.len], arg);
+        storage[offset + arg.len] = 0;
+        argv_buf[idx] = @ptrCast(&storage[offset]);
+        offset += arg.len + 1;
+    }
+    _ = execvp(argv_buf[0].?, &argv_buf);
+    std.c._exit(127);
 }
 
 pub fn writeStdinToCommand(argv_slices: []const []const u8, input: []const u8) bool {
@@ -270,19 +265,7 @@ pub fn writeStdinToCommand(argv_slices: []const []const u8, input: []const u8) b
             _ = std.c.dup2(devnull, posix.STDERR_FILENO);
             _ = std.c.close(devnull);
         }
-
-        var argv_buf: [16:null]?[*:0]const u8 = @splat(null);
-        var storage: [512]u8 = undefined;
-        var offset: usize = 0;
-        for (argv_slices, 0..) |arg, idx| {
-            if (idx >= 15 or offset + arg.len + 1 > storage.len) std.c._exit(127);
-            @memcpy(storage[offset .. offset + arg.len], arg);
-            storage[offset + arg.len] = 0;
-            argv_buf[idx] = @ptrCast(&storage[offset]);
-            offset += arg.len + 1;
-        }
-        _ = execvp(argv_buf[0].?, &argv_buf);
-        std.c._exit(127);
+        execArgv(argv_slices);
     }
 
     _ = std.c.close(pipefd[0]);
@@ -321,19 +304,7 @@ pub fn readStdoutFromCommand(allocator: std.mem.Allocator, argv_slices: []const 
             _ = std.c.dup2(devnull, posix.STDERR_FILENO);
             _ = std.c.close(devnull);
         }
-
-        var argv_buf: [16:null]?[*:0]const u8 = @splat(null);
-        var storage: [512]u8 = undefined;
-        var offset: usize = 0;
-        for (argv_slices, 0..) |arg, idx| {
-            if (idx >= 15 or offset + arg.len + 1 > storage.len) std.c._exit(127);
-            @memcpy(storage[offset .. offset + arg.len], arg);
-            storage[offset + arg.len] = 0;
-            argv_buf[idx] = @ptrCast(&storage[offset]);
-            offset += arg.len + 1;
-        }
-        _ = execvp(argv_buf[0].?, &argv_buf);
-        std.c._exit(127);
+        execArgv(argv_slices);
     }
 
     _ = std.c.close(pipefd[1]);

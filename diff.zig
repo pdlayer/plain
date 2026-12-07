@@ -12,8 +12,6 @@ const Edit = struct {
     new_idx: usize,
 };
 
-/// Computes a pure-Zig unified diff between `old_text` (disk) and `new_text` (buffer)
-/// without spawning any external commands.
 pub fn unifiedDiff(
     allocator: std.mem.Allocator,
     old_label: []const u8,
@@ -33,7 +31,7 @@ pub fn unifiedDiff(
     try splitLines(allocator, old_text, &old_lines);
     try splitLines(allocator, new_text, &new_lines);
 
-    // Trim common prefix and suffix to keep DP table tiny even on large files
+    // Trim common prefix/suffix to keep the DP table small.
     var prefix: usize = 0;
     while (prefix < old_lines.items.len and prefix < new_lines.items.len and
         std.mem.eql(u8, old_lines.items[prefix], new_lines.items[prefix])) : (prefix += 1)
@@ -58,7 +56,7 @@ pub fn unifiedDiff(
     const mid_old = old_lines.items[prefix..old_end];
     const mid_new = new_lines.items[prefix..new_end];
 
-    // Guard DP memory for extreme diffs (fallback to delete-all + insert-all for middle)
+    // Cap DP memory on huge diffs by falling back to delete-all + insert-all.
     if (mid_old.len * mid_new.len <= 2_000_000) {
         try computeLcsEdits(allocator, mid_old, mid_new, prefix, &edits);
     } else {
@@ -155,7 +153,7 @@ fn formatUnified(
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(allocator);
 
-    try appendFmt(allocator, &out, "--- {s}\n+++ {s}\n", .{ old_label, new_label });
+    try out.print(allocator, "--- {s}\n+++ {s}\n", .{ old_label, new_label });
 
     var i: usize = 0;
     while (i < edits.len) {
@@ -196,48 +194,33 @@ fn formatUnified(
         const new_start: usize = if (new_count == 0) first.new_idx else first.new_idx + 1;
         try out.appendSlice(allocator, "@@ -");
         if (old_count == 1) {
-            try appendFmt(allocator, &out, "{d}", .{old_start});
+            try out.print(allocator, "{d}", .{old_start});
         } else {
-            try appendFmt(allocator, &out, "{d},{d}", .{ old_start, old_count });
+            try out.print(allocator, "{d},{d}", .{ old_start, old_count });
         }
         try out.appendSlice(allocator, " +");
         if (new_count == 1) {
-            try appendFmt(allocator, &out, "{d}", .{new_start});
+            try out.print(allocator, "{d}", .{new_start});
         } else {
-            try appendFmt(allocator, &out, "{d},{d}", .{ new_start, new_count });
+            try out.print(allocator, "{d},{d}", .{ new_start, new_count });
         }
         try out.appendSlice(allocator, " @@\n");
 
         for (edits[hunk_start..hunk_end]) |e| {
-            switch (e.op) {
-                .equal => {
-                    try out.append(allocator, ' ');
-                    try out.appendSlice(allocator, old_lines[e.old_idx]);
-                    try out.append(allocator, '\n');
-                },
-                .delete => {
-                    try out.append(allocator, '-');
-                    try out.appendSlice(allocator, old_lines[e.old_idx]);
-                    try out.append(allocator, '\n');
-                },
-                .insert => {
-                    try out.append(allocator, '+');
-                    try out.appendSlice(allocator, new_lines[e.new_idx]);
-                    try out.append(allocator, '\n');
-                },
-            }
+            const prefix_ch: u8, const line = switch (e.op) {
+                .equal => .{ ' ', old_lines[e.old_idx] },
+                .delete => .{ '-', old_lines[e.old_idx] },
+                .insert => .{ '+', new_lines[e.new_idx] },
+            };
+            try out.append(allocator, prefix_ch);
+            try out.appendSlice(allocator, line);
+            try out.append(allocator, '\n');
         }
 
         i = hunk_end;
     }
 
     return out.toOwnedSlice(allocator);
-}
-
-fn appendFmt(allocator: std.mem.Allocator, out: *std.ArrayList(u8), comptime fmt: []const u8, args: anytype) !void {
-    const s = try std.fmt.allocPrint(allocator, fmt, args);
-    defer allocator.free(s);
-    try out.appendSlice(allocator, s);
 }
 
 test "unifiedDiff produces clean unified hunk without external commands" {

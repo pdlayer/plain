@@ -23,10 +23,10 @@ pub const Language = enum {
 
 pub const Token = enum(u8) {
     normal,
-    keyword,      // declarations: fn, const, pub, struct, def, class
-    control,      // branching/loops: if, else, for, while, switch, try, catch
-    jump,         // exits/jumps: return, break, continue, unreachable, throw, goto
-    type_name,    // types: u32, usize, void, String, Option
+    keyword, // declarations: fn, const, pub, struct, def, class
+    control, // branching/loops: if, else, for, while, switch, try, catch
+    jump, // exits/jumps: return, break, continue, unreachable, throw, goto
+    type_name, // types: u32, usize, void, String, Option
     enum_literal, // Zig .enum_val, booleans/null
     string,
     comment,
@@ -121,8 +121,7 @@ pub fn detectLanguage(path: []const u8) Language {
     return .none;
 }
 
-/// Scans lines [0..target_line) to compute the multi-line comment/string state entering `target_line`.
-/// Caps total scanned bytes so huge minified files never stall rendering.
+/// Scans lines [0..target_line) for entering state, capped to avoid stalling on huge lines.
 pub fn stateBeforeLine(lang: Language, data: []const u8, line_starts: []const usize, target_line: usize) LineState {
     if (lang == .none or target_line == 0) return .normal;
     const has_c_block = switch (lang) {
@@ -611,38 +610,39 @@ fn isControlKeyword(lang: Language, word: []const u8) bool {
 fn isDeclKeyword(lang: Language, word: []const u8) bool {
     return switch (lang) {
         .zig => inList(word, &.{
-            "const",      "var",      "fn",       "pub",            "struct",      "enum",
-            "union",      "error",    "comptime", "inline",         "extern",      "export",
-            "packed",     "test",     "asm",      "volatile",       "allowzero",   "noalias",
-            "nosuspend",  "threadlocal", "opaque", "usingnamespace",
+            "const",     "var",         "fn",       "pub",            "struct",    "enum",
+            "union",     "error",       "comptime", "inline",         "extern",    "export",
+            "packed",    "test",        "asm",      "volatile",       "allowzero", "noalias",
+            "nosuspend", "threadlocal", "opaque",   "usingnamespace",
         }),
         .rust => inList(word, &.{
-            "fn",     "let",    "mut",    "const",  "static", "pub",   "use",  "mod",
-            "struct", "enum",   "trait",  "impl",   "as",     "move",  "ref",  "type",
-            "unsafe", "extern", "crate",  "self",   "Self",   "super", "dyn",
+            "fn",     "let",    "mut",   "const", "static", "pub",   "use", "mod",
+            "struct", "enum",   "trait", "impl",  "as",     "move",  "ref", "type",
+            "unsafe", "extern", "crate", "self",  "Self",   "super", "dyn",
         }),
         .c => inList(word, &.{
-            "struct",   "union",    "enum",      "typedef",  "sizeof",    "static",
-            "extern",   "const",    "volatile",  "inline",   "register",  "restrict",
-            "class",    "public",   "private",   "protected", "virtual",  "override",
-            "namespace", "using",   "template",  "typename", "new",       "delete",
-            "auto",     "constexpr",
+            "struct",    "union",     "enum",     "typedef",   "sizeof",   "static",
+            "extern",    "const",     "volatile", "inline",    "register", "restrict",
+            "class",     "public",    "private",  "protected", "virtual",  "override",
+            "namespace", "using",     "template", "typename",  "new",      "delete",
+            "auto",      "constexpr",
         }),
         .python => inList(word, &.{ "def", "class", "import", "from", "as", "lambda", "global", "nonlocal", "assert", "del" }),
         .shell => inList(word, &.{ "function", "local", "export", "readonly", "unset", "shift", "set", "trap", "source" }),
         .go => inList(word, &.{ "package", "import", "func", "chan", "struct", "interface", "type", "var", "const", "map" }),
         .js => inList(word, &.{
-            "function", "const",   "let",        "var",    "class",     "extends",
-            "new",      "this",    "super",      "import", "export",    "from",
-            "typeof",   "instanceof", "interface", "type", "enum",      "implements", "readonly",
+            "function", "const",      "let",       "var",    "class",  "extends",
+            "new",      "this",       "super",     "import", "export", "from",
+            "typeof",   "instanceof", "interface", "type",   "enum",   "implements",
+            "readonly",
         }),
         .makefile => inList(word, &.{ "include", "export", "define", "endef" }),
         .nix => inList(word, &.{ "let", "rec", "inherit", "import" }),
         .sql => inListIgnoreCase(word, &.{
-            "SELECT", "FROM",   "INSERT", "INTO",   "VALUES", "UPDATE", "SET",    "DELETE",
-            "CREATE", "TABLE",  "DROP",   "ALTER",  "INDEX",  "JOIN",   "LEFT",   "RIGHT",
-            "INNER",  "OUTER",  "GROUP",  "BY",     "ORDER",  "ASC",    "DESC",   "LIMIT",
-            "OFFSET", "AS",     "PRIMARY", "KEY",   "FOREIGN", "REFERENCES", "DISTINCT", "UNION",
+            "SELECT", "FROM",  "INSERT",  "INTO",  "VALUES",  "UPDATE",     "SET",      "DELETE",
+            "CREATE", "TABLE", "DROP",    "ALTER", "INDEX",   "JOIN",       "LEFT",     "RIGHT",
+            "INNER",  "OUTER", "GROUP",   "BY",    "ORDER",   "ASC",        "DESC",     "LIMIT",
+            "OFFSET", "AS",    "PRIMARY", "KEY",   "FOREIGN", "REFERENCES", "DISTINCT", "UNION",
         }),
         else => false,
     };
@@ -667,9 +667,9 @@ fn isTypeName(lang: Language, word: []const u8) bool {
     return switch (lang) {
         .zig => blk: {
             if (inList(word, &.{
-                "void",    "bool",     "usize",  "isize",   "c_int",  "c_uint",
-                "c_char",  "c_long",   "c_ulong", "f16",    "f32",    "f64",
-                "f128",    "anyerror", "anytype", "anyopaque", "type", "noreturn",
+                "void",   "bool",     "usize",   "isize",     "c_int", "c_uint",
+                "c_char", "c_long",   "c_ulong", "f16",       "f32",   "f64",
+                "f128",   "anyerror", "anytype", "anyopaque", "type",  "noreturn",
             })) break :blk true;
             if (word.len >= 2 and (word[0] == 'u' or word[0] == 'i') and std.ascii.isDigit(word[1])) {
                 for (word[1..]) |c| {
@@ -680,30 +680,30 @@ fn isTypeName(lang: Language, word: []const u8) bool {
             break :blk false;
         },
         .rust => inList(word, &.{
-            "bool",  "char", "str",   "u8",    "u16",   "u32",  "u64",    "u128", "usize",
-            "i8",    "i16",  "i32",   "i64",   "i128",  "isize", "f32",   "f64",
-            "String", "Vec", "Option", "Result", "Box", "Rc",   "Arc",    "HashMap", "BTreeMap",
-            "Path",  "PathBuf",
+            "bool",    "char",   "str",    "u8",  "u16",  "u32",   "u64",     "u128",     "usize",
+            "i8",      "i16",    "i32",    "i64", "i128", "isize", "f32",     "f64",      "String",
+            "Vec",     "Option", "Result", "Box", "Rc",   "Arc",   "HashMap", "BTreeMap", "Path",
+            "PathBuf",
         }),
         .c => inList(word, &.{
-            "void",   "char",    "short",   "int",     "long",     "float",    "double",
-            "signed", "unsigned", "bool",   "size_t",  "ssize_t",  "ptrdiff_t", "intptr_t",
-            "uintptr_t", "uint8_t", "uint16_t", "uint32_t", "uint64_t", "int8_t",
-            "int16_t", "int32_t", "int64_t", "FILE",   "string",   "vector",
+            "void",      "char",     "short",    "int",      "long",     "float",     "double",
+            "signed",    "unsigned", "bool",     "size_t",   "ssize_t",  "ptrdiff_t", "intptr_t",
+            "uintptr_t", "uint8_t",  "uint16_t", "uint32_t", "uint64_t", "int8_t",    "int16_t",
+            "int32_t",   "int64_t",  "FILE",     "string",   "vector",
         }),
         .python => inList(word, &.{
-            "int",  "float", "str",  "bool", "bytes", "list",  "dict",  "set",
-            "tuple", "object", "len", "range", "print", "enumerate", "zip", "self",
+            "int",   "float",  "str", "bool",  "bytes", "list",      "dict", "set",
+            "tuple", "object", "len", "range", "print", "enumerate", "zip",  "self",
         }),
         .go => inList(word, &.{
-            "bool",  "byte", "rune", "string", "error", "any",
-            "int",   "int8", "int16", "int32", "int64",
-            "uint",  "uint8", "uint16", "uint32", "uint64", "uintptr",
-            "float32", "float64",
+            "bool",    "byte",   "rune",   "string", "error",   "any",
+            "int",     "int8",   "int16",  "int32",  "int64",   "uint",
+            "uint8",   "uint16", "uint32", "uint64", "uintptr", "float32",
+            "float64",
         }),
         .js => inList(word, &.{
-            "number", "string", "boolean", "void", "any", "unknown", "never",
-            "object", "Promise", "Array", "Map", "Set", "Record",
+            "number", "string",  "boolean", "void", "any", "unknown", "never",
+            "object", "Promise", "Array",   "Map",  "Set", "Record",
         }),
         else => false,
     };
@@ -723,15 +723,15 @@ test "highlightLine separates decl, control, jump, and zig enum literals" {
     var toks: [line.len]Token = undefined;
     _ = highlightLine(.zig, line, .normal, &toks);
 
-    try std.testing.expectEqual(Token.keyword, toks[0]);       // pub
-    try std.testing.expectEqual(Token.keyword, toks[4]);       // fn
-    try std.testing.expectEqual(Token.type_name, toks[12]);    // u32
-    try std.testing.expectEqual(Token.control, toks[24]);      // if
-    try std.testing.expectEqual(Token.jump, toks[36]);         // break
-    try std.testing.expectEqual(Token.control, toks[43]);      // else
-    try std.testing.expectEqual(Token.jump, toks[48]);         // return
+    try std.testing.expectEqual(Token.keyword, toks[0]); // pub
+    try std.testing.expectEqual(Token.keyword, toks[4]); // fn
+    try std.testing.expectEqual(Token.type_name, toks[12]); // u32
+    try std.testing.expectEqual(Token.control, toks[24]); // if
+    try std.testing.expectEqual(Token.jump, toks[36]); // break
+    try std.testing.expectEqual(Token.control, toks[43]); // else
+    try std.testing.expectEqual(Token.jump, toks[48]); // return
     try std.testing.expectEqual(Token.enum_literal, toks[55]); // .ok
-    try std.testing.expectEqual(Token.normal, toks[64]);       // .field (not enum literal!)
+    try std.testing.expectEqual(Token.normal, toks[64]); // .field (not enum literal!)
     try std.testing.expectEqual(Token.enum_literal, toks[73]); // true
 }
 

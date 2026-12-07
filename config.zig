@@ -13,9 +13,9 @@ pub const Config = struct {
         while (it.next()) |raw_line| {
             const line = std.mem.trim(u8, raw_line, " \t\r");
             if (line.len == 0 or line[0] == '#') continue;
-            const eq = std.mem.indexOfScalar(u8, line, '=') orelse continue;
-            const key = std.mem.trim(u8, line[0..eq], " \t");
-            const val = std.mem.trim(u8, line[eq + 1 ..], " \t\"'");
+            const raw_key, const raw_val = std.mem.cutScalar(u8, line, '=') orelse continue;
+            const key = std.mem.trim(u8, raw_key, " \t");
+            const val = std.mem.trim(u8, raw_val, " \t\"'");
 
             if (std.mem.eql(u8, key, "line_numbers")) {
                 if (parseBool(val)) |b| self.line_numbers = b;
@@ -65,34 +65,13 @@ pub fn loadConfig(allocator: std.mem.Allocator, io: std.Io) Config {
     const path = configPath(allocator) catch return cfg;
     defer allocator.free(path);
 
-    const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch return cfg;
-    defer file.close(io);
-
-    var content = std.ArrayList(u8).empty;
-    defer content.deinit(allocator);
-    var buf: [4096]u8 = undefined;
-    var reader = file.reader(io, &buf);
-    while (true) {
-        const chunk = reader.interface.take(2048) catch |err| switch (err) {
-            error.EndOfStream => {
-                const rem = reader.interface.buffered();
-                if (rem.len > 0) {
-                    content.appendSlice(allocator, rem) catch break;
-                    reader.interface.toss(rem.len);
-                }
-                break;
-            },
-            else => break,
-        };
-        content.appendSlice(allocator, chunk) catch break;
-    }
-
-    cfg.parse(content.items);
+    const content = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(1024 * 1024)) catch return cfg;
+    defer allocator.free(content);
+    cfg.parse(content);
     return cfg;
 }
 
-/// Watches ~/.config/plain for changes using Linux inotify (non-blocking).
-/// On non-Linux platforms (FreeBSD, macOS), degrades cleanly to a no-op watcher.
+/// Non-blocking Linux inotify watcher for ~/.config/plain (no-op on other OSes).
 pub const ConfigWatcher = struct {
     fd: c_int = -1,
     wd: c_int = -1,
@@ -104,9 +83,8 @@ pub const ConfigWatcher = struct {
         const dir = configDir(allocator) catch return .{};
         defer allocator.free(dir);
 
-        const dir_z = allocator.allocSentinel(u8, dir.len, 0) catch return .{};
+        const dir_z = allocator.dupeSentinel(u8, dir, 0) catch return .{};
         defer allocator.free(dir_z);
-        @memcpy(dir_z[0..dir.len], dir);
 
         const rc = linux.inotify_init1(linux.IN.NONBLOCK | linux.IN.CLOEXEC);
         if (@as(isize, @bitCast(rc)) < 0) return .{};
@@ -129,7 +107,6 @@ pub const ConfigWatcher = struct {
         }
     }
 
-    /// Non-blocking poll: returns true if `~/.config/plain/config` was modified.
     pub fn checkReload(self: *ConfigWatcher) bool {
         if (comptime builtin.os.tag != .linux) return false;
         if (self.fd < 0) return false;

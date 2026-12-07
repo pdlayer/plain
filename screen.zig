@@ -30,22 +30,17 @@ pub const Style = struct {
     reverse: bool = false,
 
     pub fn eql(a: Style, b: Style) bool {
-        return a.fg == b.fg and
-            a.bg == b.bg and
-            a.bold == b.bold and
-            a.dim == b.dim and
-            a.underline == b.underline and
-            a.reverse == b.reverse;
+        return std.meta.eql(a, b);
     }
 };
 
 pub const Cell = struct {
     cp: u21 = ' ',
     style: Style = .{},
-    width: u8 = 1, // 1 = normal, 2 = leading wide cell, 0 = trailing continuation of wide cell
+    width: u8 = 1, // 1 = normal, 2 = leading wide, 0 = trailing continuation
 
     pub fn eql(a: Cell, b: Cell) bool {
-        return a.cp == b.cp and a.width == b.width and a.style.eql(b.style);
+        return std.meta.eql(a, b);
     }
 };
 
@@ -218,40 +213,37 @@ pub const Screen = struct {
     }
 };
 
-/// Locale-independent terminal display width for a Unicode codepoint.
 pub fn charWidth(cp: u21) u16 {
-    if (cp == 0) return 0;
-    if (cp < 0x20 or (cp >= 0x7f and cp < 0xa0)) return 0;
-    // Combining diacritical marks and variation selectors
-    if ((cp >= 0x0300 and cp <= 0x036f) or
-        (cp >= 0x1ab0 and cp <= 0x1aff) or
-        (cp >= 0x1dc0 and cp <= 0x1dff) or
-        (cp >= 0x20d0 and cp <= 0x20ff) or
-        (cp >= 0xfe00 and cp <= 0xfe0f) or
-        (cp >= 0xfe20 and cp <= 0xfe2f) or
-        cp == 0x200b or cp == 0x200c or cp == 0x200d or cp == 0xfeff)
-    {
-        return 0;
-    }
-    // East Asian Wide / Fullwidth and Emoji blocks
-    if ((cp >= 0x1100 and cp <= 0x115f) or
-        cp == 0x2329 or cp == 0x232a or
-        (cp >= 0x2e80 and cp <= 0x303e) or
-        (cp >= 0x3040 and cp <= 0x33ff) or
-        (cp >= 0x3400 and cp <= 0x4dbf) or
-        (cp >= 0x4e00 and cp <= 0xa4cf) or
-        (cp >= 0xac00 and cp <= 0xd7a3) or
-        (cp >= 0xf900 and cp <= 0xfaff) or
-        (cp >= 0xfe10 and cp <= 0xfe19) or
-        (cp >= 0xfe30 and cp <= 0xfe6f) or
-        (cp >= 0xff00 and cp <= 0xff60) or
-        (cp >= 0xffe0 and cp <= 0xffe6) or
-        (cp >= 0x1f300 and cp <= 0x1faff) or
-        (cp >= 0x20000 and cp <= 0x3fffd))
-    {
-        return 2;
-    }
-    return 1;
+    return switch (cp) {
+        0...0x1f,
+        0x7f...0x9f,
+        0x0300...0x036f,
+        0x1ab0...0x1aff,
+        0x1dc0...0x1dff,
+        0x200b...0x200d,
+        0x20d0...0x20ff,
+        0xfe00...0xfe0f,
+        0xfe20...0xfe2f,
+        0xfeff,
+        => 0,
+        0x1100...0x115f,
+        0x2329,
+        0x232a,
+        0x2e80...0x303e,
+        0x3040...0x33ff,
+        0x3400...0x4dbf,
+        0x4e00...0xa4cf,
+        0xac00...0xd7a3,
+        0xf900...0xfaff,
+        0xfe10...0xfe19,
+        0xfe30...0xfe6f,
+        0xff00...0xff60,
+        0xffe0...0xffe6,
+        0x1f300...0x1faff,
+        0x20000...0x3fffd,
+        => 2,
+        else => 1,
+    };
 }
 
 fn appendStyle(allocator: std.mem.Allocator, out: *std.ArrayList(u8), style: Style) !void {
@@ -297,23 +289,5 @@ fn fgCode(c: Color) ?u8 {
 }
 
 fn bgCode(c: Color) ?u8 {
-    return switch (c) {
-        .default => null,
-        .black => 40,
-        .red => 41,
-        .green => 42,
-        .yellow => 43,
-        .blue => 44,
-        .magenta => 45,
-        .cyan => 46,
-        .white => 47,
-        .bright_black => 100,
-        .bright_red => 101,
-        .bright_green => 102,
-        .bright_yellow => 103,
-        .bright_blue => 104,
-        .bright_magenta => 105,
-        .bright_cyan => 106,
-        .bright_white => 107,
-    };
+    return if (fgCode(c)) |code| code + 10 else null;
 }
