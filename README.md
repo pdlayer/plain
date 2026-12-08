@@ -13,7 +13,7 @@ $ git diff | plain
 
 - **Column tiling** — arrange files side by side and stacked vertically. Drag column borders horizontally or pane headers vertically to resize; open a second live view of the same buffer with `Zerox`.
 - **Familiar editing** — `Ctrl+S/C/X/V/Z/Y/F/H/G/A`, grouped word-level undo, auto-closing brackets and quotes, matching bracket highlight, per-filetype/auto-detected tabs and spaces (`Makefile` and Go use tabs), `Ctrl+/` comments, and `Alt+=`/`Alt+-` number inc/dec.
-- **Built-in search and diff** — `Alt+G` searches across project files in-process (no `rg`/`grep` spawned) into `+Search`; `Alt+V` or `Diff` shows a pure-Zig unified diff against disk in `+Diff`.
+- **Built-in search, definitions, and diff** — `Alt+G` searches across project files in-process (no `rg`/`grep` spawned) into `+Search`; `F12` / `Alt+.` jumps to symbol definitions without LSP (with optional `ctags` `tags` file support) and `Alt+M` lists file symbols in `+Outline`; `Alt+V` or `Diff` shows a pure-Zig unified diff against disk in `+Diff`.
 - **ANSI syntax highlighting** — respects your terminal theme across 15 languages (Zig, Rust, C/C++, Python, Shell/`PKGBUILD`, Go, JS/TS, JSON, TOML, YAML, Markdown, Makefile, Nix, SQL, Diff) and windows huge minified lines so scrolling stays fast.
 - **Safe saves and recovery** — atomic temp-file + `fsync` + `rename` saves preserving permissions and symlinks, external-change warnings with `Alt+R` reload, and periodic `0600` crash-recovery drafts in `$XDG_STATE_HOME/plain/recovery/`.
 - **System clipboard and stdin** — copies via OSC 52 plus `pbcopy`, `wl-copy`, `xclip`, or `xsel`. Piping into `plain` opens `+stdin` and attaches TUI input to `/dev/tty`.
@@ -43,6 +43,7 @@ Each pane starts with an editable tag line showing its file path on the left and
 | `Ctrl+F` / `Ctrl+H` (`Alt+H`) | Find / find & replace |
 | `Alt+F`, `F3` / `Shift+F3` | Search word under cursor; next / previous match |
 | `Alt+G` / `Ctrl+G` | Project search (`+Search`) / go to `line[:col]` |
+| `F12` (`Alt+.`) / `Alt+M` | Go to definition (`+Defs`) / file symbol outline (`+Outline`) |
 | `Alt+[` / `Alt+]` | Jump back / forward in location history |
 | `Ctrl+/` | Toggle line or block comment |
 | `Alt+=` / `Alt+-` | Increment / decrement decimal or `0x` hex number |

@@ -161,6 +161,7 @@ pub const Pane = struct {
         if (trimmed[0] == '|' or trimmed[0] == '<' or trimmed[0] == '>') return trimmed;
         if (std.ascii.eqlIgnoreCase(trimmed, "diff") or
             std.ascii.eqlIgnoreCase(trimmed, "zerox") or
+            std.ascii.eqlIgnoreCase(trimmed, "outline") or
             std.ascii.eqlIgnoreCase(trimmed, "dump") or
             std.ascii.eqlIgnoreCase(trimmed, "load") or
             std.ascii.eqlIgnoreCase(trimmed, "watch") or

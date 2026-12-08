@@ -10,6 +10,7 @@ const syntax = @import("syntax.zig");
 const diff_mod = @import("diff.zig");
 const config_mod = @import("config.zig");
 const session_mod = @import("session.zig");
+const symbols = @import("symbols.zig");
 
 const Screen = screen_mod.Screen;
 const Style = screen_mod.Style;
@@ -906,6 +907,16 @@ pub const Editor = struct {
                         try self.actionShowDiff();
                         return;
                     },
+                    '.' => {
+                        self.warn_exit = false;
+                        try self.actionGotoDefinition();
+                        return;
+                    },
+                    'm' => {
+                        self.warn_exit = false;
+                        try self.actionShowOutline();
+                        return;
+                    },
                     '[' => {
                         self.warn_exit = false;
                         try self.actionJumpBack();
@@ -1071,6 +1082,10 @@ pub const Editor = struct {
                     } else {
                         try self.actionFindNextQuick();
                     }
+                    return;
+                }
+                if (num == 12) {
+                    try self.actionGotoDefinition();
                     return;
                 }
             },
@@ -1742,6 +1757,10 @@ pub const Editor = struct {
             try self.actionShowDiff();
             return;
         }
+        if (std.ascii.eqlIgnoreCase(trimmed, "outline")) {
+            try self.actionShowOutline();
+            return;
+        }
         if (std.ascii.eqlIgnoreCase(trimmed, "dump") or std.ascii.startsWithIgnoreCase(trimmed, "dump ")) {
             const arg = if (trimmed.len > 4) std.mem.trim(u8, trimmed[4..], " \t") else "";
             try self.actionDumpSession(if (arg.len > 0) arg else null);
@@ -1900,6 +1919,129 @@ pub const Editor = struct {
         const output = exec.runShellCommand(self.allocator, cmd, 2 * 1024 * 1024) catch return;
         defer self.allocator.free(output);
         try self.showNamedPane("+Output", output, false);
+    }
+
+    fn actionGotoDefinition(self: *Editor) !void {
+        const pane = self.layout.activePane() orelse return;
+        const word = pane.body.wordAtCursor();
+        if (word.len == 0) {
+            self.setStatus("No symbol under cursor");
+            return;
+        }
+
+        const cur_path = pane.filePath();
+        const cur_line = pane.body.offsetToPos(pane.body.cursor).line;
+
+        var hits = std.ArrayList(symbols.SymbolHit).empty;
+        defer {
+            for (hits.items) |*h| h.deinit(self.allocator);
+            hits.deinit(self.allocator);
+        }
+
+        // 1. Search current open buffer first (so unsaved definitions are found)
+        if (cur_path.len > 0 and !pane.body.is_dir) {
+            try symbols.findInText(self.allocator, cur_path, pane.body.data.items, word, &hits);
+        }
+
+        // 2. If not found in current file, check ctags `tags` file, then scan project
+        if (hits.items.len == 0) {
+            try symbols.findInCtags(self.allocator, self.io, word, &hits);
+        }
+        if (hits.items.len == 0) {
+            try symbols.findInProject(self.allocator, self.io, word, cur_path, &hits);
+        } else if (hits.items.len == 1 and
+            std.mem.eql(u8, hits.items[0].path, cur_path) and
+            hits.items[0].line == cur_line)
+        {
+            // Cursor is already on the local definition: look across the rest of the project too
+            try symbols.findInProject(self.allocator, self.io, word, cur_path, &hits);
+        }
+
+        if (hits.items.len == 0) {
+            self.setStatusFmt("Definition not found: {s}", .{word});
+            return;
+        }
+
+        if (hits.items.len == 1) {
+            const h = hits.items[0];
+            try self.recordJump();
+            try self.openPathAtLineCol(h.path, h.line, h.col);
+            self.setStatusFmt("Definition: {s} ({s}:{d})", .{ word, h.path, h.line + 1 });
+            return;
+        }
+
+        var out = std.ArrayList(u8).empty;
+        defer out.deinit(self.allocator);
+        for (hits.items) |h| {
+            const line_s = try std.fmt.allocPrint(self.allocator, "{s}:{d}:{d}: {s}\n", .{
+                h.path,
+                h.line + 1,
+                h.col + 1,
+                h.preview,
+            });
+            defer self.allocator.free(line_s);
+            try out.appendSlice(self.allocator, line_s);
+        }
+        try self.showNamedPane("+Defs", out.items, true);
+        self.setStatusFmt("Definitions for {s}: {d}", .{ word, hits.items.len });
+    }
+
+    fn actionShowOutline(self: *Editor) !void {
+        const pane = self.layout.activePane() orelse return;
+        const path = pane.filePath();
+        if (path.len == 0 or pane.body.is_dir) {
+            self.setStatus("No file for outline");
+            return;
+        }
+
+        var hits = std.ArrayList(symbols.SymbolHit).empty;
+        defer {
+            for (hits.items) |*h| h.deinit(self.allocator);
+            hits.deinit(self.allocator);
+        }
+        try symbols.collectOutline(self.allocator, path, pane.body.data.items, &hits);
+
+        if (hits.items.len == 0) {
+            self.setStatus("No outline symbols found");
+            return;
+        }
+
+        var out = std.ArrayList(u8).empty;
+        defer out.deinit(self.allocator);
+        for (hits.items) |h| {
+            const line_s = try std.fmt.allocPrint(self.allocator, "{s}:{d}:{d}: {s}\n", .{
+                h.path,
+                h.line + 1,
+                h.col + 1,
+                h.preview,
+            });
+            defer self.allocator.free(line_s);
+            try out.appendSlice(self.allocator, line_s);
+        }
+        try self.showNamedPane("+Outline", out.items, true);
+        self.setStatusFmt("Outline: {d} symbol(s)", .{hits.items.len});
+    }
+
+    fn openPathAtLineCol(self: *Editor, path: []const u8, line: usize, col: usize) !void {
+        const dest_pane = if (self.layout.findPaneByPath(path)) |found| blk: {
+            self.switchActivePane(found.col, found.pane);
+            break :blk self.layout.columns.items[found.col].panes.items[found.pane];
+        } else blk: {
+            const target_col = if (self.layout.columns.items.len > 1)
+                (self.layout.active_col + 1) % self.layout.columns.items.len
+            else
+                0;
+            const p = try self.layout.addPaneToColumn(target_col, path);
+            self.loadPaneWithRecovery(p, path);
+            break :blk p;
+        };
+        self.layout.compute(self.screen.width, self.screen.height, self.hasBottomBar());
+        dest_pane.body.setCursorLineCol(line, col, false);
+        if (dest_pane.body_rect.h > 0) {
+            dest_pane.scroll_y = line -| (dest_pane.body_rect.h / 3);
+        }
+        dest_pane.ensureCursorVisible(self.show_lines);
+        self.focus = .body;
     }
 
     fn actionShowDiff(self: *Editor) !void {
@@ -2196,7 +2338,11 @@ pub const Editor = struct {
         };
 
         if (target.line) |ln| {
+            self.layout.compute(self.screen.width, self.screen.height, self.hasBottomBar());
             dest_pane.body.setCursorLineCol(ln, target.col orelse 0, false);
+            if (dest_pane.body_rect.h > 0) {
+                dest_pane.scroll_y = ln -| (dest_pane.body_rect.h / 3);
+            }
             dest_pane.ensureCursorVisible(self.show_lines);
         }
         self.focus = .body;

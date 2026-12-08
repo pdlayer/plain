@@ -80,6 +80,12 @@ open a second live view sharing the same buffer.
 .It Ic Alt+V
 Show a built-in unified diff of unsaved changes against disk in
 .Ql +Diff .
+.It Ic F12 , Alt+.
+Go to definition of the symbol under the cursor
+.Pq searches current buffer, Pa tags No file if present, and project files in-process; opens Ql +Defs No on multiple matches .
+.It Ic Alt+M
+Show an outline of functions and types in the current file in
+.Ql +Outline .
 .It Ic Alt+[ , Alt+]
 Jump backward / forward in location history.
 .It Ic Ctrl+P
@@ -180,6 +186,9 @@ after every save
 .It Cm Diff
 Open a built-in unified diff against disk in
 .Ql +Diff .
+.It Cm Outline
+List functions and types in the current file in
+.Ql +Outline .
 .It Cm Zerox
 Open a second live view of the current buffer.
 .It Cm Dump Op Ar file

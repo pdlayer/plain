@@ -24,6 +24,8 @@ const help_str =
     \\  Alt+= / Alt+-   Increment / decrement number under cursor
     \\  Alt+D           Zerox: open live shared view of active pane
     \\  Alt+V           Diff unsaved changes against disk into +Diff
+    \\  F12 / Alt+.     Go to definition (in-process + ctags fallback)
+    \\  Alt+M           Outline: list functions/types of current file (+Outline)
     \\  Alt+[ / Alt+]   Jump back / forward in location history
     \\  Ctrl+P          Pipe selection (or whole buffer) through shell command
     \\  Ctrl+Backspace  Delete word backward (also Alt+Backspace)
@@ -48,6 +50,7 @@ const help_str =
     \\Tag commands:
     \\  Watch <cmd>     Re-run <cmd> into +Output on every Save (bare 'Watch' disables)
     \\  Diff            Show built-in unified diff against disk in +Diff
+    \\  Outline         List functions and types in current file (+Outline)
     \\  Dump / Load     Save or restore session layout
     \\  Zerox           Open a second live view of the current buffer
     \\
@@ -125,5 +128,6 @@ test {
     _ = @import("diff.zig");
     _ = @import("config.zig");
     _ = @import("session.zig");
+    _ = @import("symbols.zig");
     _ = @import("editor.zig");
 }
